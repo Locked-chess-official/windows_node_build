@@ -19,8 +19,12 @@ Fixes:
     node.gyp never built a host tool, and the old gen_node_def used
     LoadLibrary which cannot load an ARM64 DLL on an x64 host.
 
-  * node.gyp node_mksnapshot: drop BUILDING_NODE_EXTENSION (same PR) so a
-    shared-library cross-compile does not use the dllimport snapshot path.
+  * node.gyp node_mksnapshot: drop BUILDING_NODE_EXTENSION only when that
+    target already depends on the static `node_base` library (Node.js 24.20+
+    layout from the same PR). On 22.x, node_mksnapshot still links the
+    libnode DLL and must keep BUILDING_NODE_EXTENSION / dllimport, or the
+    linker reports unresolved data symbols (cli_options, isolate_data_mutex_,
+    wrapper_data_map_) without the __imp_ prefix.
 """
 from __future__ import annotations
 
@@ -127,14 +131,30 @@ def patch_gen_node_def(root: Path) -> None:
     else:
         _log("No gen_node_def target in node.gyp")
 
-    # mksnapshot dllimport fix from the same PR (only if not already present
-    # in that target).
+    # mksnapshot dllimport fix from the same PR.
+    # Only valid when node_mksnapshot statically links node_base. On Node.js
+    # 22.x it still depends on <(node_lib_target_name) (the shared DLL) and
+    # includes node.gypi, which sets BUILDING_NODE_EXTENSION on executables
+    # so data symbols are referenced as dllimport. Stripping that define
+    # makes the linker look for the raw symbols, which are not in libnode.lib:
+    #   unresolved external symbol ... node::per_process::cli_options
+    #   unresolved external symbol ... IsolateData::isolate_data_mutex_
+    #   unresolved external symbol ... IsolateData::wrapper_data_map_
+    #   fatal error LNK1120: 3 unresolved externals (node_mksnapshot.exe)
     text = gyp.read_text(encoding="utf-8")
     m = MKSNAPSHOT_DEFINES.search(text)
     if m:
         already = "BUILDING_NODE_EXTENSION" in (m.group(0) + text[m.end(): m.end() + 400])
+        # Scope the dependency check to this target (node_lib may also mention node_base).
+        uses_static_base = "'node_base'" in m.group(0) or "node_base'," in m.group(0)
         if already:
             _log("node.gyp node_mksnapshot already drops BUILDING_NODE_EXTENSION")
+        elif not uses_static_base:
+            _log(
+                "Skipping node_mksnapshot defines!: this tree links mksnapshot "
+                "against the libnode DLL, not static node_base; "
+                "BUILDING_NODE_EXTENSION must stay"
+            )
         else:
             insert = (
                 m.group(1)
