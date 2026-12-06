@@ -71,11 +71,7 @@ def header_files_from_install_py(root: Path, with_openssl: bool) -> list[str]:
     """Ask Node's tools/install.py which headers it would install; return paths relative to root."""
     install_py = root / "tools" / "install.py"
     spec = importlib.util.spec_from_file_location("node_install_py", install_py)
-    if spec is None or spec.loader is None:
-        raise SystemExit(f"{install_py}: cannot import")
     mod = importlib.util.module_from_spec(spec)
-    if mod is None:
-        raise SystemExit(f"{install_py}: cannot load")
     old_cwd = os.getcwd()
     os.chdir(root)  # install.py works with paths relative to the source root
     try:
@@ -121,7 +117,7 @@ def read_version(root: Path) -> str:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0]) # type: ignore
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--node-dir", required=True, type=Path)
     ap.add_argument("--arch", required=True, choices=sorted(PE_MACHINE))
     ap.add_argument("--config", default="Release", choices=["Release", "Debug"])
@@ -139,9 +135,30 @@ def main() -> int:
     rel_out = f"out/{a.config}"
     out_dir = root / "out" / a.config
     dll, lib = out_dir / "libnode.dll", out_dir / "libnode.lib"
+
+    def diagnose_missing(missing: Path) -> str:
+        lines = [f"missing {missing} (is this a finished `vcbuild ... dll` tree?)"]
+        def listing(dirpath: Path, label: str, limit: int = 40):
+            if not dirpath.exists():
+                lines.append(f"  {label}: directory does not exist")
+                return
+            items = sorted(dirpath.iterdir(), key=lambda p: p.name.lower())
+            lines.append(f"  {label}: {len(items)} entries")
+            for p in items[:limit]:
+                kind = "dir" if p.is_dir() else f"{p.stat().st_size} bytes"
+                lines.append(f"    {p.name}  ({kind})")
+            if len(items) > limit:
+                lines.append(f"    ... {len(items) - limit} more")
+        listing(root, str(root))
+        listing(out_dir, str(out_dir))
+        for cand in (root / "config.gypi", root / "out" / "config.gypi", root / "Release" / "config.gypi"):
+            if cand.is_file():
+                lines.append(f"  note: config.gypi exists at {cand}")
+        return "\n".join(lines)
+
     for f in (root / "src" / "node.h", root / "config.gypi", dll, lib):
         if not f.is_file():
-            raise SystemExit(f"missing {f} (is this a finished `vcbuild ... dll` tree?)")
+            raise SystemExit(diagnose_missing(f))
 
     if not a.skip_pe_check:
         got = pe_machine(dll)

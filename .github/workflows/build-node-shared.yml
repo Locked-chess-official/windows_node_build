@@ -112,6 +112,14 @@ jobs:
             echo "::warning::Node.js >= 24 requires ClangCL on Windows; vcbuild.bat will force it anyway."
           fi
 
+          # windows-11-arm currently ships only Visual Studio 2026. Node's vcbuild.bat
+          # only searches for VS 2026 once the vs2026 switch is present (Node.js 24.14+
+          # and 26+). Older tags look only for VS 2022 ("[17.6,18.0)") and print
+          # "Failed to find a suitable Visual Studio installation", then exit 0.
+          vcbuild=$(curl -fsSL --retry 3 "https://raw.githubusercontent.com/nodejs/node/${ref}/vcbuild.bat")             || { echo "::error::Cannot read vcbuild.bat for Node.js ref '$ref'"; exit 1; }
+          if grep -q 'vs2026' <<< "$vcbuild"; then knows_vs2026=true; else knows_vs2026=false; fi
+          echo "vcbuild knows VS 2026: $knows_vs2026"
+
           # Upstream Windows architecture support (official binaries / BUILDING.md):
           #   x64   : all versions
           #   x86   : Node.js <= 22 only (32-bit Windows was dropped in Node.js 23)
@@ -137,7 +145,16 @@ jobs:
             fi
             case "$a" in
               x64|x86) runner=windows-2022; cross=false ;;
-              arm64) if [ "$IN_ARM64_MODE" = "cross" ]; then runner=windows-2022; cross=true; else runner=windows-11-arm; cross=false; fi ;;
+              arm64)
+                if [ "$IN_ARM64_MODE" = "cross" ]; then
+                  runner=windows-2022; cross=true
+                elif [ "$knows_vs2026" != "true" ]; then
+                  echo "::notice::Node.js $ref vcbuild.bat has no VS 2026 support (added in 24.14 / 26). windows-11-arm has only VS 2026, so arm64 will be cross-compiled on windows-2022 (VS 2022)."
+                  runner=windows-2022; cross=true
+                else
+                  runner=windows-11-arm; cross=false
+                fi
+                ;;
             esac
             entries+=("$(jq -cn --arg arch "$a" --arg runner "$runner" --argjson cross "$cross" '{arch:$arch, runner:$runner, cross:$cross}')")
           done
@@ -254,6 +271,16 @@ jobs:
           python --version
           if (Get-Command nasm -ErrorAction SilentlyContinue) { nasm -v }
           Write-Host "Runner arch: $env:PROCESSOR_ARCHITECTURE  target: $env:ARCH  clang-cl: $env:USE_CLANG  cross: ${{ matrix.cross }}"
+          $vswhere = @(
+            "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe",
+            "${env:ProgramFiles}\Microsoft Visual Studio\Installer\vswhere.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if ($vswhere) {
+            Write-Host "Visual Studio installations:"
+            & $vswhere -all -products * -prerelease -format json |
+              ConvertFrom-Json |
+              ForEach-Object { Write-Host ("  {0}  {1}  {2}" -f $_.installationVersion, $_.displayName, $_.installationPath) }
+          } else { Write-Host "vswhere not found" }
 
       - name: Build Node.js as shared library (vcbuild dll)
         shell: cmd
@@ -263,7 +290,26 @@ jobs:
           set EXTRA=
           if /I "%USE_CLANG%"=="true" set EXTRA=clang-cl
           call vcbuild.bat release %ARCH% dll nosign %EXTRA%
-          if errorlevel 1 exit /b 1
+          set VCBUILD_ERR=%ERRORLEVEL%
+          rem vcbuild can "fail" and still exit 0 (e.g. no matching Visual Studio:
+          rem it prints "Failed to find a suitable Visual Studio installation" and
+          rem `goto exit` / `exit /b %exit_code%` with exit_code unset). Always check outputs.
+          if not exist config.gypi (
+            echo ::error::vcbuild exited %VCBUILD_ERR% without writing config.gypi. The build did not actually run. If the log says "Failed to find a suitable Visual Studio installation", this Node.js version's vcbuild does not recognize the VS on this runner.
+            dir /b
+            exit /b 1
+          )
+          if not exist out\Release\libnode.dll (
+            echo ::error::vcbuild exited %VCBUILD_ERR% but out\Release\libnode.dll is missing.
+            if exist out\Release (dir /b out\Release) else (echo out\Release does not exist)
+            exit /b 1
+          )
+          if not exist out\Release\libnode.lib (
+            echo ::error::vcbuild exited %VCBUILD_ERR% but out\Release\libnode.lib is missing.
+            dir /b out\Release
+            exit /b 1
+          )
+          if not "%VCBUILD_ERR%"=="0" exit /b %VCBUILD_ERR%
 
       - name: Disk usage after build
         if: always()

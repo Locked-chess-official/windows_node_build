@@ -16,7 +16,7 @@ The zips are consumed by [node_python_bridge](https://github.com/Locked-chess-of
 | Arch | Runner | Node.js versions | Notes |
 | --- | --- | --- | --- |
 | `x64` | `windows-2022` | all | NASM for OpenSSL asm |
-| `arm64` | `windows-11-arm` (native, default) or `windows-2022` (`arm64_mode: cross`) | >= 19 | no NASM |
+| `arm64` | `windows-11-arm` (native, default) or `windows-2022` (`arm64_mode: cross`) | >= 19 | no NASM. Native needs a Node.js whose `vcbuild.bat` knows VS 2026 (24.14+ / 26+): the arm runner has only VS 2026. Older tags are automatically cross-compiled on `windows-2022` (VS 2022). |
 | `x86` | `windows-2022` | **<= 22 only** | Node.js 23 dropped 32-bit Windows; requesting x86 for 23+ fails, `arch: all` skips it |
 
 ClangCL is used for Node.js >= 24 (required upstream; `vcbuild.bat` forces it anyway). Node.js >= 26 also needs Rust (`deps/crates`, Temporal): it is preinstalled on the x64 image and installed with rustup when missing.
@@ -44,6 +44,7 @@ Inputs:
 
 ### Build fixes applied to released versions
 
+- **Visual Studio on `windows-11-arm`:** that image ships only VS 2026. Node.js 22.x and 24.13 and earlier only look for VS 2022, fail with `Failed to find a suitable Visual Studio installation`, and **exit 0**, so a later packaging step would be the first to fail (`config.gypi` missing). The resolve job detects this (whether `vcbuild.bat` contains `vs2026`) and cross-compiles those versions on `windows-2022` instead. The build step also fails immediately unless `config.gypi` and `out\Release\libnode.dll` / `libnode.lib` exist.
 - **`synchronization.lib` for Rust std** (Node.js 26.x with Rust >= 1.100): the Rust standard library now uses `WaitOnAddress` / `WakeByAddressSingle` / `WakeByAddressAll`, and `deps/crates/crates.gyp` did not link `synchronization.lib`, so linking `mksnapshot` failed. Fixed upstream in [nodejs/node#67590](https://github.com/nodejs/node/pull/67590); the workflow adds `-lsynchronization` only when the tree lacks it.
 
 ## Release layout
