@@ -206,8 +206,10 @@ jobs:
             'node\deps\uv\include\uv.h',
             'node\src\node.h'
           )
+          # Windows paths are case-insensitive: compare both sides in lower case.
+          $listingLower = $listing.ToLowerInvariant()
           foreach ($f in $required) {
-            if (-not $listing.ToLowerInvariant().Contains($f)) {
+            if (-not $listingLower.Contains($f.ToLowerInvariant())) {
               Write-Error "Missing in zip: $f"
               exit 1
             }
