@@ -41,6 +41,7 @@ Inputs:
 | `use_clang` | `auto` | `auto`: ClangCL for Node.js >= 24; `true` / `false`. |
 | `include_npm` | `true` | Put `deps/npm` into the zip. |
 | `publish` | `true` | Publish to the release (ignored for non-tag refs). |
+| `publish_run_id` | (empty) | Skip the build and publish artifacts from this earlier run id (they are kept 14 days). |
 
 ### Build fixes applied to released versions
 
@@ -55,6 +56,7 @@ Inputs:
   - `libnode-win-<arch>.zip.sha256` (uploaded last: marks the architecture as finished)
   - `libnode-win-<arch>-pdb.zip` (+ `.sha256`): debug symbols, optional
 - Re-running a build replaces the assets of that architecture.
+- The publish job first pushes the git tag, then creates the release from that tag. It does **not** use `gh release create --target <sha>`: that API call needs `workflows: write` (which `GITHUB_TOKEN` cannot have) when `main` has moved and `.github/workflows` differs from the build commit, and fails with `HTTP 403: Resource not accessible by integration`.
 
 ### What is in `libnode-win-<arch>.zip`
 

@@ -55,6 +55,11 @@ on:
         required: true
         default: true
         type: boolean
+      publish_run_id:
+        description: "Skip the build and publish artifacts from this earlier workflow run id (e.g. 47638970917)"
+        required: false
+        default: ""
+        type: string
 
 # Least privilege by default; only the publish job gets contents: write.
 permissions:
@@ -170,6 +175,7 @@ jobs:
   build:
     name: Build libnode (${{ matrix.arch }})
     needs: resolve
+    if: ${{ inputs.publish_run_id == '' }}
     runs-on: ${{ matrix.runner }}
     # GitHub-hosted jobs are killed after 6 h; stop a bit earlier so logs are kept.
     timeout-minutes: 355
@@ -354,7 +360,7 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: [resolve, build]
-    if: ${{ !cancelled() && needs.resolve.result == 'success' && needs.resolve.outputs.publish == 'true' }}
+    if: ${{ !cancelled() && needs.resolve.result == 'success' && needs.resolve.outputs.publish == 'true' && (needs.build.result == 'success' || needs.build.result == 'failure' || (needs.build.result == 'skipped' && inputs.publish_run_id != '')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -363,12 +369,17 @@ jobs:
       group: publish-${{ needs.resolve.outputs.node_ref }}
       cancel-in-progress: false
     steps:
+      # Credentials from this checkout are used to push the release tag (see below).
+      - name: Checkout (for tag push)
+        uses: actions/checkout@v7
+
       - name: Download build artifacts
         uses: actions/download-artifact@v8
         with:
           pattern: libnode-win-*
           path: assets
           merge-multiple: true
+          run-id: ${{ inputs.publish_run_id || github.run_id }}
 
       - name: Create release and upload assets
         env:
@@ -376,6 +387,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.resolve.outputs.node_ref }}
           TARGET_SHA: ${{ github.sha }}
+          PUBLISH_RUN_ID: ${{ inputs.publish_run_id }}
         run: |
           set -euo pipefail
           shopt -s nullglob
@@ -385,21 +397,52 @@ jobs:
           if [ "${#mains[@]}" -eq 0 ]; then echo "::error::No libnode zip was built"; exit 1; fi
           ls -l assets
 
+          # If republishing another run's artifacts, tag that run's commit, not this workflow's SHA.
+          if [ -n "${PUBLISH_RUN_ID:-}" ]; then
+            TARGET_SHA=$(gh api "repos/${GH_REPO}/actions/runs/${PUBLISH_RUN_ID}" --jq .head_sha)
+            echo "Publishing artifacts from run $PUBLISH_RUN_ID (commit $TARGET_SHA)"
+          fi
+
+          # Do not use 'gh release create --target SHA' to materialize the tag.
+          # Since Nov 2023, POST /releases with a target commit whose .github/workflows
+          # differs from the default branch tip also requires workflows: write, which
+          # GITHUB_TOKEN cannot have (cli/cli#9514). That is a 403
+          # "Resource not accessible by integration" even when the job has contents: write.
+          # Pushing the tag with git first, then creating the release from the existing tag, is fine.
+          ensure_tag() {
+            git fetch --depth=1 origin "$TARGET_SHA"
+            got=$(git ls-remote origin "refs/tags/${TAG}" | awk '{print $1}')
+            if [ -n "$got" ]; then
+              # lightweight tag: ls-remote is the commit; annotated: peel it
+              peeled=$(git ls-remote --refs origin "refs/tags/${TAG}^{}" | awk '{print $1}')
+              point=${peeled:-$got}
+              if [ "$point" != "$TARGET_SHA" ]; then
+                echo "::error::Tag $TAG already points at $point, expected $TARGET_SHA"
+                exit 1
+              fi
+              echo "Tag $TAG already points at $TARGET_SHA"
+              return 0
+            fi
+            git tag "$TAG" "$TARGET_SHA"
+            git push origin "refs/tags/${TAG}"
+          }
+
           if ! gh release view "$TAG" > /dev/null 2>&1; then
             cat > notes.md <<NOTES
-          Node.js ${TAG} built from source on Windows as a **shared** library (\`libnode.dll\`).
+          Node.js ${TAG} built from source on Windows as a **shared** library (libnode.dll).
 
           | Asset | Contents |
           | --- | --- |
-          | \`libnode-win-<arch>.zip\` | \`out/Release/libnode.dll\` + \`libnode.lib\`, public embedder headers (\`src/\`, \`deps/v8/include\`, \`deps/uv/include\`, zlib), \`config.gypi\`, \`deps/npm\`, \`LICENSE\`, \`BUILD-INFO.json\` |
-          | \`libnode-win-<arch>.zip.sha256\` | SHA-256 of the zip (uploaded last: marks the arch as finished) |
-          | \`libnode-win-<arch>-pdb.zip\` | Debug symbols (\`libnode.pdb\`), optional |
+          | libnode-win-<arch>.zip | out/Release/libnode.dll + libnode.lib, public embedder headers (src/, deps/v8/include, deps/uv/include, zlib), config.gypi, deps/npm, LICENSE, BUILD-INFO.json |
+          | libnode-win-<arch>.zip.sha256 | SHA-256 of the zip (uploaded last: marks the arch as finished) |
+          | libnode-win-<arch>-pdb.zip | Debug symbols (libnode.pdb), optional |
 
-          The zip keeps the Node.js source-tree layout, so it can be used directly as \`NODE_SOURCE_DIR\`
-          (node_python_bridge: \`NODEBRIDGE_LIBNODE_REPO=${GITHUB_REPOSITORY}\`, \`NODEBRIDGE_LIBNODE_TAG=${TAG}\`).
+          The zip keeps the Node.js source-tree layout, so it can be used directly as NODE_SOURCE_DIR
+          (node_python_bridge: NODEBRIDGE_LIBNODE_REPO=${GITHUB_REPOSITORY}, NODEBRIDGE_LIBNODE_TAG=${TAG}).
           Architectures: x64, arm64, and x86 for Node.js <= 22.
           NOTES
-            if ! gh release create "$TAG" --target "$TARGET_SHA" --title "Node.js $TAG (shared build, Windows)" \
+            ensure_tag
+            if ! gh release create "$TAG" --title "Node.js $TAG (shared build, Windows)" \
                  --notes-file notes.md --latest=false; then
               gh release view "$TAG" > /dev/null 2>&1 || { echo "::error::Cannot create release $TAG"; exit 1; }
               echo "Release $TAG was created by another run; reusing it"
@@ -429,7 +472,7 @@ jobs:
           echo "Published $url" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Fail if an architecture failed
-        if: needs.build.result != 'success'
+        if: needs.build.result != 'success' && needs.build.result != 'skipped'
         run: |
           echo "::error::At least one architecture failed to build (build result: ${{ needs.build.result }}); the others were published."
           exit 1
