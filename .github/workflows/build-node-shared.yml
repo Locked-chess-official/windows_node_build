@@ -248,28 +248,11 @@ jobs:
 
       # Build fixes for released Node.js versions. Each fix is applied only when
       # the tree still needs it (so newer releases that contain it are untouched).
+      # See scripts/patch_node_source.py.
       - name: Apply Windows build fixes
         shell: pwsh
         run: |
-          # Rust >= 1.100 std uses WaitOnAddress/WakeByAddress* (synchronization.lib).
-          # node_crates.lib is linked by gyp/lld-link, which does not get rustc's
-          # default libraries, so mksnapshot fails with
-          #   lld-link : error : undefined symbol: __declspec(dllimport) WakeByAddressSingle
-          # Upstream fix: nodejs/node#67590 (commit fa49b1361b, on main since 2026-11-26).
-          $gyp = Join-Path $env:NODE_DIR 'deps\crates\crates.gyp'
-          if (Test-Path $gyp) {
-            $text = Get-Content $gyp -Raw
-            if ($text -match 'synchronization') {
-              Write-Host "crates.gyp already links synchronization.lib"
-            } elseif ($text -match "'-lntdll',") {
-              $text = $text -replace "(?m)^(\s*)'-lntdll',\r?\n", "`${1}'-lntdll',`n`${1}'-lsynchronization',`n"
-              if ($text -notmatch "'-lsynchronization'") { Write-Error "Failed to patch crates.gyp"; exit 1 }
-              Set-Content -Path $gyp -Value $text -NoNewline -Encoding utf8
-              Write-Host "Patched crates.gyp: added -lsynchronization (nodejs/node#67590)"
-            } else {
-              Write-Host "::warning::crates.gyp has an unexpected layout; synchronization.lib fix not applied"
-            }
-          }
+          python scripts/patch_node_source.py $env:NODE_DIR
 
       - name: Show toolchain
         shell: pwsh

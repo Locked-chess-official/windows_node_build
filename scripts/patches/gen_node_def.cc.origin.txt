@@ -1,0 +1,4 @@
+Source: https://github.com/nodejs/node/blob/v24.23.0/tools/gen_node_def.cc
+Same content as v26.14.0. From nodejs/node#63963 (commit 4a425b41d9).
+Applied to older Node.js trees that cannot parse a cross-compiled ARM64 libnode.dll
+with the original LoadLibrary-based tool.
