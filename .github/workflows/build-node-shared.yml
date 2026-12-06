@@ -61,7 +61,8 @@ on:
         default: ""
         type: string
 
-# Least privilege by default; only the publish job gets contents: write.
+# Least privilege by default; the publish job gets contents: write and actions: read
+# (actions: read is required to download artifacts from another workflow run).
 permissions:
   contents: read
 
@@ -317,6 +318,7 @@ jobs:
                     '--out', (Join-Path $out "$env:ASSET_BASE.zip"),
                     '--pdb-zip', (Join-Path $out "$env:ASSET_BASE-pdb.zip"),
                     '--info', "node_commit=$env:NODE_SHA",
+                    '--info', 'workflow_commit=${{ github.sha }}',
                     '--info', 'runner=${{ matrix.runner }}',
                     '--info', 'cross_compiled=${{ matrix.cross }}',
                     '--info', 'build_repo=${{ github.repository }}',
@@ -348,20 +350,23 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: write
+      actions: read
     concurrency:
       group: publish-${{ needs.resolve.outputs.node_ref }}
       cancel-in-progress: false
     steps:
-      # Credentials from this checkout are used to push the release tag (see below).
-      - name: Checkout (for tag push)
-        uses: actions/checkout@v7
-
       - name: Download build artifacts
         uses: actions/download-artifact@v8
         with:
           pattern: libnode-win-*
           path: assets
           merge-multiple: true
+          # Cross-run download (publish_run_id) is ignored unless github-token is set;
+          # without it the action only looks at the current run (which has no artifacts
+          # when the build job is skipped). The token also needs actions: read
+          # (job-level contents: write alone sets other scopes to none).
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
           run-id: ${{ inputs.publish_run_id || github.run_id }}
 
       - name: Create release and upload assets
@@ -374,42 +379,41 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          zips=(assets/libnode-win-*.zip)
+          mkdir -p assets
+          # merge-multiple flattens into assets/; also search subdirs in case it did not.
+          mapfile -t zips < <(find assets -type f -name 'libnode-win-*.zip' | sort)
           mains=()
           for z in "${zips[@]}"; do [[ "$z" == *-pdb.zip ]] || mains+=("$z"); done
-          if [ "${#mains[@]}" -eq 0 ]; then echo "::error::No libnode zip was built"; exit 1; fi
-          ls -l assets
+          if [ "${#mains[@]}" -eq 0 ]; then
+            echo "::error::No libnode zip found under assets/ (run-id=${PUBLISH_RUN_ID:-$GITHUB_RUN_ID})."
+            echo "When republishing, download-artifact needs github-token and actions: read."
+            find assets -print 2>/dev/null || ls -laR assets || true
+            exit 1
+          fi
+          ls -l "${zips[@]}"
 
-          # If republishing another run's artifacts, tag that run's commit, not this workflow's SHA.
+          # SHA of the workflow commit that *built* the artifacts (for notes /
+          # BUILD-INFO). This is not used as the git tag target.
+          BUILD_SHA=${TARGET_SHA}
           if [ -n "${PUBLISH_RUN_ID:-}" ]; then
-            TARGET_SHA=$(gh api "repos/${GH_REPO}/actions/runs/${PUBLISH_RUN_ID}" --jq .head_sha)
-            echo "Publishing artifacts from run $PUBLISH_RUN_ID (commit $TARGET_SHA)"
+            BUILD_SHA=$(gh api "repos/${GH_REPO}/actions/runs/${PUBLISH_RUN_ID}" --jq .head_sha)
+            echo "Publishing artifacts from run $PUBLISH_RUN_ID (build commit $BUILD_SHA)"
+          else
+            echo "Build commit $BUILD_SHA (this run)"
           fi
 
-          # Do not use 'gh release create --target SHA' to materialize the tag.
-          # Since Nov 2023, POST /releases with a target commit whose .github/workflows
-          # differs from the default branch tip also requires workflows: write, which
-          # GITHUB_TOKEN cannot have (cli/cli#9514). That is a 403
-          # "Resource not accessible by integration" even when the job has contents: write.
-          # Pushing the tag with git first, then creating the release from the existing tag, is fine.
-          ensure_tag() {
-            git fetch --depth=1 origin "$TARGET_SHA"
-            got=$(git ls-remote origin "refs/tags/${TAG}" | awk '{print $1}')
-            if [ -n "$got" ]; then
-              # lightweight tag: ls-remote is the commit; annotated: peel it
-              peeled=$(git ls-remote --refs origin "refs/tags/${TAG}^{}" | awk '{print $1}')
-              point=${peeled:-$got}
-              if [ "$point" != "$TARGET_SHA" ]; then
-                echo "::error::Tag $TAG already points at $point, expected $TARGET_SHA"
-                exit 1
-              fi
-              echo "Tag $TAG already points at $TARGET_SHA"
-              return 0
-            fi
-            git tag "$TAG" "$TARGET_SHA"
-            git push origin "refs/tags/${TAG}"
-          }
-
+          # The tag in this repo is only a Node.js version label (v22.23.5, …).
+          # It must not be forced onto the build commit. GITHUB_TOKEN cannot be
+          # given workflows: write, and GitHub rejects both
+          #   gh release create --target <sha>
+          # and
+          #   git push origin refs/tags/<tag>   # when the tag points at <sha>
+          # if <sha>'s .github/workflows differs from the default branch tip
+          # (cli/cli#9514, actions/checkout#1421). Existing tags were created
+          # with --target $GITHUB_SHA when that SHA *was* main, so they worked.
+          # Create the release without --target: GitHub tags the current default
+          # branch tip (identical workflow files). If a tag already exists at
+          # any commit, reuse it; do not move it and do not fail on a mismatch.
           if ! gh release view "$TAG" > /dev/null 2>&1; then
             cat > notes.md <<NOTES
           Node.js ${TAG} built from source on Windows as a **shared** library (libnode.dll).
@@ -423,8 +427,10 @@ jobs:
           The zip keeps the Node.js source-tree layout, so it can be used directly as NODE_SOURCE_DIR
           (node_python_bridge: NODEBRIDGE_LIBNODE_REPO=${GITHUB_REPOSITORY}, NODEBRIDGE_LIBNODE_TAG=${TAG}).
           Architectures: x64, arm64, and x86 for Node.js <= 22.
+
+          Workflow commit that produced these artifacts: ${BUILD_SHA} (also in each zip's BUILD-INFO.json as workflow_commit / build_run).
+          The release tag is a Node.js version label; it is created on the default branch tip and is not required to point at the build commit.
           NOTES
-            ensure_tag
             if ! gh release create "$TAG" --title "Node.js $TAG (shared build, Windows)" \
                  --notes-file notes.md --latest=false; then
               gh release view "$TAG" > /dev/null 2>&1 || { echo "::error::Cannot create release $TAG"; exit 1; }

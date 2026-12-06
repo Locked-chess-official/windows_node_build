@@ -41,7 +41,7 @@ Inputs:
 | `use_clang` | `auto` | `auto`: ClangCL for Node.js >= 24; `true` / `false`. |
 | `include_npm` | `true` | Put `deps/npm` into the zip. |
 | `publish` | `true` | Publish to the release (ignored for non-tag refs). |
-| `publish_run_id` | (empty) | Skip the build and publish artifacts from this earlier run id (they are kept 14 days). |
+| `publish_run_id` | (empty) | Skip the build and publish artifacts from this earlier run id (they are kept 14 days). The publish job must pass `github-token` to `download-artifact` and have `actions: read`, otherwise the action looks only at the current run and finds no zips. |
 
 ### Build fixes applied to released versions
 
@@ -51,13 +51,13 @@ Inputs:
 
 ## Release layout
 
-- **Tag / release:** the Node.js version, e.g. `v24.11.1` (a tag of *this* repository, pointing at the commit that ran the build). Releases are created with `--latest=false`; `fetch_libnode.py` picks the newest `vX.Y.Z` release that has the requested asset.
+- **Tag / release:** the Node.js version, e.g. `v24.11.1`. The tag is only a version label. When a release is first created, `gh release create $TAG` (no `--target`) lets GitHub place the tag on the **current default-branch tip**. It is not required to point at the workflow commit that built the zip — that SHA is recorded in each zip's `BUILD-INFO.json` (`workflow_commit`, `build_run`) and in the release notes. Releases are created with `--latest=false`; `fetch_libnode.py` picks the newest `vX.Y.Z` release that has the requested asset.
 - **Assets per architecture:**
   - `libnode-win-<arch>.zip` (`x64`, `arm64`, `x86`)
   - `libnode-win-<arch>.zip.sha256` (uploaded last: marks the architecture as finished)
   - `libnode-win-<arch>-pdb.zip` (+ `.sha256`): debug symbols, optional
 - Re-running a build replaces the assets of that architecture.
-- The publish job first pushes the git tag, then creates the release from that tag. It does **not** use `gh release create --target <sha>`: that API call needs `workflows: write` (which `GITHUB_TOKEN` cannot have) when `main` has moved and `.github/workflows` differs from the build commit, and fails with `HTTP 403: Resource not accessible by integration`.
+- Do **not** create the tag or the release with `--target <build sha>`, and do **not** `git push` a tag that points at a historical build commit. `GITHUB_TOKEN` cannot be given `workflows: write`. If that commit's `.github/workflows` differs from `main`, GitHub rejects the ref (`HTTP 403: Resource not accessible by integration`, or `refusing to allow a GitHub App to create or update workflow … without workflows permission`; see [cli/cli#9514](https://github.com/cli/cli/issues/9514) and [actions/checkout#1421](https://github.com/actions/checkout/issues/1421)). An existing tag at any commit is reused and never moved.
 
 ### What is in `libnode-win-<arch>.zip`
 
@@ -93,7 +93,7 @@ For each version and each architecture in `ARCHES` (default `x64 x86 arm64`; x86
 
 ## Repository setup
 
-- **Settings → Actions → General → Workflow permissions**: allow the permissions requested by the workflows (`contents: write` for the publish job, `actions: write` for detection).
+- **Settings → Actions → General → Workflow permissions**: allow the permissions requested by the workflows (`contents: write` and `actions: read` for the publish job, so it can download artifacts from a previous run via `publish_run_id`; `actions: write` for detection).
 - Scheduled workflows run only from the default branch and are disabled after 60 days without activity.
 - GitHub-hosted jobs are limited to 6 hours; builds use `timeout-minutes: 355`.
 - `windows-11-arm` runners are available for public repositories; for a private repository use `arm64_mode: cross`.
