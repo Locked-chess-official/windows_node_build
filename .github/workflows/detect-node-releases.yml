@@ -34,8 +34,10 @@ concurrency:
 
 env:
   BUILD_WORKFLOW: build-node-shared.yml
-  # Space-separated architectures to build for each new version (x64 and/or arm64).
-  ARCHES: "x64"
+  # Space-separated architectures to consider for each version. Architectures a
+  # Node.js line does not support on Windows are skipped automatically
+  # (x86: Node.js <= 22 only; arm64: Node.js >= 19).
+  ARCHES: "x64 x86 arm64"
 
 jobs:
   detect:
@@ -95,19 +97,24 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
           while read -r version; do
+            major=${version#v}; major=${major%%.*}
+            assets=$(gh release view "$version" --json assets --jq '.assets[].name' 2>/dev/null < /dev/null || true)
             for arch in $ARCHES; do
-              asset_prefix="node-${version}-win-${arch}-shared"
+              case "$arch" in
+                x86) if [ "$major" -gt 22 ]; then continue; fi ;;
+                arm64) if [ "$major" -lt 19 ]; then continue; fi ;;
+              esac
               # A build counts as finished when its checksum file (uploaded last) is in the release.
-              assets=$(gh release view "$version" --json assets --jq '.assets[].name' 2>/dev/null || true)
-              if grep -qxF "${asset_prefix}.sha256.txt" <<< "$assets"; then
+              if grep -qxF "libnode-win-${arch}.zip.sha256" <<< "$assets"; then
                 result="already built"
-              elif grep -qxF "Build Node.js ${version} (${arch})" active.txt; then
+              elif grep -qxF "Build Node.js ${version} (${arch})" active.txt \
+                   || grep -qxF "Build Node.js ${version} (all)" active.txt; then
                 result="build already queued or running"
               elif [ "${DRY_RUN:-false}" = "true" ]; then
                 result="would trigger build (dry run)"
               else
                 gh workflow run "$BUILD_WORKFLOW" --ref "$GITHUB_REF_NAME" \
-                  -f node_ref="$version" -f arch="$arch" -f use_clang=auto -f publish=true
+                  -f node_ref="$version" -f arch="$arch" -f use_clang=auto -f publish=true < /dev/null
                 result="build triggered"
               fi
               echo "$version $arch: $result"

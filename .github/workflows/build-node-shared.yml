@@ -1,11 +1,12 @@
 name: Build Node.js (shared, Windows)
 
-# Builds Node.js from source on Windows as a shared library (libnode.dll),
-# zips the WHOLE source/build directory, and publishes the zip to a GitHub
-# Release named after the Node.js version tag (for example v22.12.0).
+# Builds Node.js from source on Windows as a shared library (libnode.dll) for
+# x64 / x86 / arm64, packs a TRIMMED zip per architecture
+# (libnode-win-<arch>.zip: embedder headers + libnode.dll/.lib + npm, see
+# scripts/package_libnode.py) and publishes the zips to a GitHub Release named
+# after the Node.js version tag (for example v24.11.1).
 #
-# Builds take hours, so this workflow is manual-only (no push trigger). The
-# companion workflow "detect-node-releases.yml" starts it automatically.
+# Manual-only (builds take hours). "detect-node-releases.yml" starts it automatically.
 
 run-name: ${{ format('Build Node.js {0} ({1})', inputs.node_ref, inputs.arch) }}
 
@@ -13,18 +14,28 @@ on:
   workflow_dispatch:
     inputs:
       node_ref:
-        description: "Node.js tag or branch to build (e.g. v22.12.0). Only tags like vX.Y.Z are published."
+        description: "Node.js tag or branch to build (e.g. v24.11.1). Only tags like vX.Y.Z are published."
         required: true
-        default: "v22.12.0"
+        default: "v24.11.1"
         type: string
       arch:
-        description: "Target architecture"
+        description: "Target architecture (all = every architecture this Node.js version supports on Windows)"
         required: true
-        default: "x64"
+        default: "all"
         type: choice
         options:
+          - all
           - x64
+          - x86
           - arm64
+      arm64_mode:
+        description: "arm64: build natively on windows-11-arm, or cross-compile on windows-2022 (x64)"
+        required: true
+        default: "native"
+        type: choice
+        options:
+          - native
+          - cross
       use_clang:
         description: "Use ClangCL: auto = only for Node.js >= 24 (required there), true = always, false = never"
         required: true
@@ -34,81 +45,156 @@ on:
           - auto
           - "true"
           - "false"
+      include_npm:
+        description: "Include deps/npm (npm CLI, ~11 MiB) in the zip"
+        required: true
+        default: true
+        type: boolean
       publish:
-        description: "Publish the zip to a GitHub Release (only when node_ref is a version tag like v22.12.0)"
+        description: "Publish the zips to a GitHub Release (only when node_ref is a version tag like v24.11.1)"
         required: true
         default: true
         type: boolean
 
-# contents: write is needed to create the tag/release and upload assets.
+# Least privilege by default; only the publish job gets contents: write.
 permissions:
-  contents: write
+  contents: read
 
-# One build per Node.js ref + architecture at a time; never cancel a running build.
+# One build per Node.js ref + architecture selection at a time; never cancel a running build.
 concurrency:
   group: build-node-${{ inputs.node_ref }}-${{ inputs.arch }}
   cancel-in-progress: false
 
-env:
-  NODE_DIR: C:\node
-  # GitHub release assets are limited to 2 GiB per file. Zips larger than
-  # this are split into parts of this size (value in MiB; 1900 MiB < 2 GiB).
-  MAX_ASSET_MIB: "1900"
-
 jobs:
-  build:
-    name: Build libnode.dll
-    runs-on: windows-2022
-    timeout-minutes: 360
-
+  resolve:
+    name: Resolve version and architectures
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      node_ref: ${{ steps.r.outputs.node_ref }}
+      major: ${{ steps.r.outputs.major }}
+      publish: ${{ steps.r.outputs.publish }}
+      clang: ${{ steps.r.outputs.clang }}
+      matrix: ${{ steps.r.outputs.matrix }}
     steps:
       - name: Resolve parameters
-        shell: pwsh
+        id: r
         env:
           IN_NODE_REF: ${{ inputs.node_ref }}
           IN_ARCH: ${{ inputs.arch }}
+          IN_ARM64_MODE: ${{ inputs.arm64_mode }}
+          IN_USE_CLANG: ${{ inputs.use_clang }}
           IN_PUBLISH: ${{ inputs.publish }}
         run: |
-          $ref = $env:IN_NODE_REF.Trim()
-          if ($ref -notmatch '^[A-Za-z0-9._/-]+$') {
-            Write-Error "Invalid node_ref: '$ref'"
-            exit 1
+          set -euo pipefail
+          ref=$(echo "$IN_NODE_REF" | xargs)
+          if ! [[ "$ref" =~ ^[A-Za-z0-9._/-]+$ ]]; then echo "::error::Invalid node_ref '$ref'"; exit 1; fi
+          if [[ "$ref" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then ref="v$ref"; fi
+          is_release=false; [[ "$ref" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] && is_release=true
+
+          publish=$IN_PUBLISH
+          if [ "$publish" = "true" ] && [ "$is_release" != "true" ]; then
+            echo "::warning::node_ref '$ref' is not a version tag (vX.Y.Z); building without publishing."
+            publish=false
+          fi
+
+          # Read the major version from the ref without cloning.
+          hdr=$(curl -fsSL --retry 3 "https://raw.githubusercontent.com/nodejs/node/${ref}/src/node_version.h") \
+            || { echo "::error::Cannot read src/node_version.h for Node.js ref '$ref'"; exit 1; }
+          major=$(sed -nE 's/^#define[[:space:]]+NODE_MAJOR_VERSION[[:space:]]+([0-9]+).*/\1/p' <<< "$hdr")
+          [ -n "$major" ] || { echo "::error::NODE_MAJOR_VERSION not found"; exit 1; }
+
+          case "$IN_USE_CLANG" in
+            true) clang=true ;; false) clang=false ;;
+            *) if [ "$major" -ge 24 ]; then clang=true; else clang=false; fi ;;
+          esac
+          if [ "$major" -ge 24 ] && [ "$clang" = "false" ]; then
+            echo "::warning::Node.js >= 24 requires ClangCL on Windows; vcbuild.bat will force it anyway."
+          fi
+
+          # Upstream Windows architecture support (official binaries / BUILDING.md):
+          #   x64   : all versions
+          #   x86   : Node.js <= 22 only (32-bit Windows was dropped in Node.js 23)
+          #   arm64 : Node.js >= 19 (first official win-arm64 binaries)
+          supported() {
+            case "$1" in
+              x64) return 0 ;;
+              x86) [ "$major" -le 22 ] ;;
+              arm64) [ "$major" -ge 19 ] ;;
+              *) return 1 ;;
+            esac
           }
-          # Accept "22.12.0" as a shorthand for "v22.12.0".
-          if ($ref -match '^\d+\.\d+\.\d+$') { $ref = "v$ref" }
-          $isRelease = $ref -match '^v\d+\.\d+\.\d+$'
+          if [ "$IN_ARCH" = "all" ]; then requested="x64 x86 arm64"; else requested="$IN_ARCH"; fi
+          entries=()
+          for a in $requested; do
+            if ! supported "$a"; then
+              if [ "$IN_ARCH" = "all" ]; then
+                echo "::notice::Skipping $a: not supported by Node.js $major on Windows"
+                continue
+              fi
+              echo "::error::$a is not supported by Node.js $major on Windows (x86: <= 22, arm64: >= 19)"
+              exit 1
+            fi
+            case "$a" in
+              x64|x86) runner=windows-2022; cross=false ;;
+              arm64) if [ "$IN_ARM64_MODE" = "cross" ]; then runner=windows-2022; cross=true; else runner=windows-11-arm; cross=false; fi ;;
+            esac
+            entries+=("$(jq -cn --arg arch "$a" --arg runner "$runner" --argjson cross "$cross" '{arch:$arch, runner:$runner, cross:$cross}')")
+          done
+          [ "${#entries[@]}" -gt 0 ] || { echo "::error::No architecture to build"; exit 1; }
+          matrix=$(printf '%s\n' "${entries[@]}" | jq -cs '{include: .}')
 
-          $publish = ($env:IN_PUBLISH -eq 'true')
-          if ($publish -and -not $isRelease) {
-            Write-Host "::warning::node_ref '$ref' is not a version tag (vX.Y.Z); the build will run but nothing will be published."
-            $publish = $false
-          }
+          {
+            echo "node_ref=$ref"; echo "major=$major"; echo "publish=$publish"
+            echo "clang=$clang"; echo "matrix=$matrix"
+          } >> "$GITHUB_OUTPUT"
+          echo "node_ref=$ref major=$major clang=$clang publish=$publish matrix=$matrix"
 
-          $safe = $ref -replace '[^A-Za-z0-9._-]', '-'
-          $name = "node-$safe-win-$env:IN_ARCH-shared"
-
-          "NODE_REF=$ref"                              >> $env:GITHUB_ENV
-          "ARCH=$env:IN_ARCH"                          >> $env:GITHUB_ENV
-          "ASSET_NAME=$name"                           >> $env:GITHUB_ENV
-          "PUBLISH_RELEASE=$($publish.ToString().ToLower())" >> $env:GITHUB_ENV
-
-          Write-Host "node_ref=$ref arch=$env:IN_ARCH asset=$name publish=$publish"
+  build:
+    name: Build libnode (${{ matrix.arch }})
+    needs: resolve
+    runs-on: ${{ matrix.runner }}
+    # GitHub-hosted jobs are killed after 6 h; stop a bit earlier so logs are kept.
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.resolve.outputs.matrix) }}
+    env:
+      NODE_REF: ${{ needs.resolve.outputs.node_ref }}
+      NODE_MAJOR: ${{ needs.resolve.outputs.major }}
+      USE_CLANG: ${{ needs.resolve.outputs.clang }}
+      ARCH: ${{ matrix.arch }}
+      ASSET_BASE: libnode-win-${{ matrix.arch }}
+    steps:
+      # The full build needs ~25-35 GB. Use the drive with the most free space.
+      - name: Pick work drive
+        shell: pwsh
+        run: |
+          Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Free } |
+            Select-Object Name, @{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}}, @{n='UsedGB';e={[math]::Round($_.Used/1GB,1)}} | Format-Table
+          $best = Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Name -in 'C','D' -and $_.Free } |
+            Sort-Object Free -Descending | Select-Object -First 1
+          $dir = "$($best.Name):\node"
+          $freeGB = [math]::Round($best.Free / 1GB, 1)
+          if ($freeGB -lt 40) { Write-Host "::warning::Only $freeGB GB free on $($best.Name): (a full build needs ~25-35 GB)" }
+          "NODE_DIR=$dir" >> $env:GITHUB_ENV
+          Write-Host "Building in $dir ($freeGB GB free)"
 
       - name: Enable long paths for git
         shell: pwsh
         run: git config --system core.longpaths true
 
       - name: Checkout this repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
-      # NASM is needed for OpenSSL assembler modules; not needed for ARM64 targets.
+      # NASM is needed for the OpenSSL assembler modules on x64/x86 (not on arm64).
       - name: Set up NASM
-        if: inputs.arch == 'x64'
+        if: matrix.arch != 'arm64'
         uses: ilammy/setup-nasm@v1
 
       - name: Clone Node.js source
@@ -116,241 +202,188 @@ jobs:
         run: |
           git clone --depth 1 --branch "$env:NODE_REF" https://github.com/nodejs/node.git $env:NODE_DIR
           if ($LASTEXITCODE -ne 0) { Write-Error "Cannot clone Node.js ref '$env:NODE_REF'"; exit 1 }
-          git -C $env:NODE_DIR log -1 --oneline
+          git -C $env:NODE_DIR log -1 --format='%H %s'
+          "NODE_SHA=$(git -C $env:NODE_DIR rev-parse HEAD)" >> $env:GITHUB_ENV
 
-          $header = Get-Content (Join-Path $env:NODE_DIR 'src\node_version.h') -Raw
-          if ($header -notmatch '#define\s+NODE_MAJOR_VERSION\s+(\d+)') {
-            Write-Error "Cannot read NODE_MAJOR_VERSION from src\node_version.h"
-            exit 1
+      # Node.js >= 26 links a Rust staticlib (deps/crates, Temporal) and needs cargo.
+      - name: Set up Rust (only when deps/crates exists)
+        shell: pwsh
+        run: |
+          if (-not (Test-Path (Join-Path $env:NODE_DIR 'deps\crates'))) { Write-Host "No deps\crates: Rust not needed"; exit 0 }
+          if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+            $triple = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'aarch64-pc-windows-msvc' } else { 'x86_64-pc-windows-msvc' }
+            $init = Join-Path $env:RUNNER_TEMP 'rustup-init.exe'
+            Invoke-WebRequest "https://static.rust-lang.org/rustup/dist/$triple/rustup-init.exe" -OutFile $init
+            & $init -y --profile minimal --default-toolchain stable
+            if ($LASTEXITCODE -ne 0) { Write-Error "rustup-init failed"; exit 1 }
+            "$env:USERPROFILE\.cargo\bin" >> $env:GITHUB_PATH
+            $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
           }
-          $major = [int]$Matches[1]
-          Write-Host "Node.js major version: $major"
+          if ('${{ matrix.cross }}' -eq 'true') { rustup target add aarch64-pc-windows-msvc }
+          cargo --version
+          rustc --version
 
-          # ClangCL: Node.js >= 24 requires it on Windows (vcbuild.bat also forces it).
-          $mode = '${{ inputs.use_clang }}'
-          switch ($mode) {
-            'true'  { $clang = $true }
-            'false' { $clang = $false }
-            default { $clang = ($major -ge 24) }
+      # Build fixes for released Node.js versions. Each fix is applied only when
+      # the tree still needs it (so newer releases that contain it are untouched).
+      - name: Apply Windows build fixes
+        shell: pwsh
+        run: |
+          # Rust >= 1.100 std uses WaitOnAddress/WakeByAddress* (synchronization.lib).
+          # node_crates.lib is linked by gyp/lld-link, which does not get rustc's
+          # default libraries, so mksnapshot fails with
+          #   lld-link : error : undefined symbol: __declspec(dllimport) WakeByAddressSingle
+          # Upstream fix: nodejs/node#67590 (commit fa49b1361b, on main since 2026-11-26).
+          $gyp = Join-Path $env:NODE_DIR 'deps\crates\crates.gyp'
+          if (Test-Path $gyp) {
+            $text = Get-Content $gyp -Raw
+            if ($text -match 'synchronization') {
+              Write-Host "crates.gyp already links synchronization.lib"
+            } elseif ($text -match "'-lntdll',") {
+              $text = $text -replace "(?m)^(\s*)'-lntdll',\r?\n", "`${1}'-lntdll',`n`${1}'-lsynchronization',`n"
+              if ($text -notmatch "'-lsynchronization'") { Write-Error "Failed to patch crates.gyp"; exit 1 }
+              Set-Content -Path $gyp -Value $text -NoNewline -Encoding utf8
+              Write-Host "Patched crates.gyp: added -lsynchronization (nodejs/node#67590)"
+            } else {
+              Write-Host "::warning::crates.gyp has an unexpected layout; synchronization.lib fix not applied"
+            }
           }
-          Write-Host "use_clang=$mode -> clang-cl: $clang"
-          "USE_CLANG=$($clang.ToString().ToLower())" >> $env:GITHUB_ENV
 
       - name: Show toolchain
         shell: pwsh
         run: |
-          # Node.js 26+ needs Rust (Temporal); the windows-2022 image ships it.
           python --version
-          if (Get-Command cargo -ErrorAction SilentlyContinue) { cargo --version } else { Write-Host "::warning::cargo not found (needed by Node.js 26+)" }
-          if ($env:ARCH -eq 'arm64' -and (Get-Command rustup -ErrorAction SilentlyContinue)) {
-            rustup target add aarch64-pc-windows-msvc
-          }
+          if (Get-Command nasm -ErrorAction SilentlyContinue) { nasm -v }
+          Write-Host "Runner arch: $env:PROCESSOR_ARCHITECTURE  target: $env:ARCH  clang-cl: $env:USE_CLANG  cross: ${{ matrix.cross }}"
 
       - name: Build Node.js as shared library (vcbuild dll)
         shell: cmd
-        working-directory: C:\node
+        timeout-minutes: 340
         run: |
+          cd /d "%NODE_DIR%"
           set EXTRA=
           if /I "%USE_CLANG%"=="true" set EXTRA=clang-cl
           call vcbuild.bat release %ARCH% dll nosign %EXTRA%
           if errorlevel 1 exit /b 1
 
-      - name: Verify libnode.dll exists
+      - name: Disk usage after build
+        if: always()
         shell: pwsh
         run: |
-          $release = Join-Path $env:NODE_DIR 'out\Release'
-          $dll = Join-Path $release 'libnode.dll'
-          if (-not (Test-Path $dll)) {
-            Write-Host "::error::libnode.dll not found: $dll"
-            Get-ChildItem $release -File -ErrorAction SilentlyContinue | Select-Object Name, Length | Format-Table
-            exit 1
-          }
-          Get-Item $dll | Select-Object FullName, Length | Format-List
-          if (Test-Path (Join-Path $release 'libnode.lib')) { Write-Host "libnode.lib was also generated" }
+          Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Free } |
+            Select-Object Name, @{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}} | Format-Table
 
-      # vcbuild creates C:\node\Release (and sometimes Debug) as links to
-      # out\<config>. Remove the links only (never their targets) so nothing is packed twice.
-      - name: Remove Release/Debug links created by vcbuild
+      - name: Package trimmed zip
         shell: pwsh
+        env:
+          INCLUDE_NPM: ${{ inputs.include_npm }}
         run: |
-          foreach ($name in @('Release', 'Debug')) {
-            $link = Join-Path $env:NODE_DIR $name
-            $item = Get-Item $link -Force -ErrorAction SilentlyContinue
-            if ($null -eq $item) { continue }
-            if ($item.LinkType) {
-              Write-Host "Removing link $link ($($item.LinkType)) -> $($item.Target)"
-              cmd /c rmdir "$link"
-              if (Test-Path $link) { Write-Error "Cannot remove link $link"; exit 1 }
-            } else {
-              Write-Host "$link is not a link; keeping it"
-            }
-          }
-
-      - name: Package whole Node.js directory as zip
-        id: pkg
-        shell: pwsh
-        run: |
-          $outDir = Join-Path $env:GITHUB_WORKSPACE 'release-assets'
-          New-Item -ItemType Directory -Force $outDir | Out-Null
-          $zip = Join-Path $outDir "$env:ASSET_NAME.zip"
-
-          7z a -tzip -mx=5 "$zip" $env:NODE_DIR
-          if ($LASTEXITCODE -ne 0) { Write-Error "7z failed with exit code $LASTEXITCODE"; exit 1 }
-
-          # Verify that the key files are inside the zip (paths are relative to C:\, i.e. node\...).
-          $listing = (7z l -ba "$zip") -join "`n"
-          if ($LASTEXITCODE -ne 0) { Write-Error "7z l failed"; exit 1 }
-          $required = @(
-            'node\out\Release\libnode.dll',
-            'node\deps\v8\include\v8.h',
-            'node\deps\uv\include\uv.h',
-            'node\src\node.h'
-          )
-          # Windows paths are case-insensitive: compare both sides in lower case.
-          $listingLower = $listing.ToLowerInvariant()
-          foreach ($f in $required) {
-            if (-not $listingLower.Contains($f.ToLowerInvariant())) {
-              Write-Error "Missing in zip: $f"
-              exit 1
-            }
-            Write-Host "Found in zip: $f"
-          }
-
-          $size = (Get-Item $zip).Length
-          Write-Host ("Zip size: {0:N0} bytes ({1:N2} GiB)" -f $size, ($size / 1GB))
-
-          # Checksum of the complete zip (before any splitting).
-          $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
-          $sumFile = Join-Path $outDir "$env:ASSET_NAME.sha256.txt"
-          "$hash  $env:ASSET_NAME.zip" | Out-File -Encoding ascii $sumFile
-
-          # GitHub release assets are limited to 2 GiB each: split big zips into raw parts
-          # (name.zip.001, name.zip.002, ...). Concatenating the parts gives back the zip.
-          $maxBytes = [int64]$env:MAX_ASSET_MIB * 1MB
-          $split = $size -gt $maxBytes
-          if ($split) {
-            Write-Host "Zip is larger than $env:MAX_ASSET_MIB MiB; splitting into parts"
-            $buffer = New-Object byte[] (16MB)
-            $in = [System.IO.File]::OpenRead($zip)
-            try {
-              $index = 1
-              while ($in.Position -lt $in.Length) {
-                $part = "{0}.{1:D3}" -f $zip, $index
-                $out = [System.IO.File]::Create($part)
-                try {
-                  $remaining = $maxBytes
-                  while ($remaining -gt 0) {
-                    $n = $in.Read($buffer, 0, [int][Math]::Min($buffer.Length, $remaining))
-                    if ($n -le 0) { break }
-                    $out.Write($buffer, 0, $n)
-                    $remaining -= $n
-                  }
-                } finally { $out.Dispose() }
-                $index++
-              }
-            } finally { $in.Dispose() }
-            Remove-Item $zip
-          }
-
-          # Check the part sizes and that the parts add up to the original size.
-          $files = Get-ChildItem $outDir -File | Where-Object { $_.Name -ne "$env:ASSET_NAME.sha256.txt" }
-          $total = ($files | Measure-Object Length -Sum).Sum
-          if ($total -ne $size) { Write-Error "Packaged size $total does not match zip size $size"; exit 1 }
-          foreach ($f in $files) {
+          $out = Join-Path $env:GITHUB_WORKSPACE 'release-assets'
+          $pyArgs = @('scripts/package_libnode.py', '--node-dir', $env:NODE_DIR, '--arch', $env:ARCH,
+                    '--out', (Join-Path $out "$env:ASSET_BASE.zip"),
+                    '--pdb-zip', (Join-Path $out "$env:ASSET_BASE-pdb.zip"),
+                    '--info', "node_commit=$env:NODE_SHA",
+                    '--info', 'runner=${{ matrix.runner }}',
+                    '--info', 'cross_compiled=${{ matrix.cross }}',
+                    '--info', 'build_repo=${{ github.repository }}',
+                    '--info', 'build_run=${{ github.run_id }}')
+          if ($env:INCLUDE_NPM -ne 'true') { $pyArgs += '--no-npm' }
+          python @pyArgs
+          if ($LASTEXITCODE -ne 0) { Write-Error "packaging failed"; exit 1 }
+          Get-ChildItem $out | Select-Object Name, Length | Format-Table
+          foreach ($f in Get-ChildItem $out -File) {
             if ($f.Length -gt 2GB - 1) { Write-Error "$($f.Name) exceeds the 2 GiB release asset limit"; exit 1 }
           }
-          Get-ChildItem $outDir | Select-Object Name, Length | Format-Table
-
-          "split=$($split.ToString().ToLower())" >> $env:GITHUB_OUTPUT
-          "dir=$outDir" >> $env:GITHUB_OUTPUT
 
       - name: Upload build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
-          name: ${{ env.ASSET_NAME }}
-          path: ${{ steps.pkg.outputs.dir }}
+          name: ${{ env.ASSET_BASE }}
+          path: release-assets/
           compression-level: 0
-          retention-days: 7
+          retention-days: 14
+          if-no-files-found: error
 
-      # Creates the release/tag for this Node.js version if needed and uploads the zip
-      # (or its parts). The tag points at the commit of this workflow run.
-      # The checksum file is uploaded LAST: the detect workflow treats it as the
-      # "build complete" marker.
-      - name: Publish GitHub Release
-        if: env.PUBLISH_RELEASE == 'true'
-        shell: pwsh
+  # Uploads whatever architectures succeeded (a failed arch does not block the
+  # others), then fails if any build failed.
+  publish:
+    name: Publish GitHub Release
+    needs: [resolve, build]
+    if: ${{ !cancelled() && needs.resolve.result == 'success' && needs.resolve.outputs.publish == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    concurrency:
+      group: publish-${{ needs.resolve.outputs.node_ref }}
+      cancel-in-progress: false
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: libnode-win-*
+          path: assets
+          merge-multiple: true
+
+      - name: Create release and upload assets
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.resolve.outputs.node_ref }}
           TARGET_SHA: ${{ github.sha }}
-          SPLIT: ${{ steps.pkg.outputs.split }}
-          ASSETS_DIR: ${{ steps.pkg.outputs.dir }}
         run: |
-          $tag = $env:NODE_REF
-          $prefix = "$env:ASSET_NAME."
+          set -euo pipefail
+          shopt -s nullglob
+          zips=(assets/libnode-win-*.zip)
+          mains=()
+          for z in "${zips[@]}"; do [[ "$z" == *-pdb.zip ]] || mains+=("$z"); done
+          if [ "${#mains[@]}" -eq 0 ]; then echo "::error::No libnode zip was built"; exit 1; fi
+          ls -l assets
 
-          function Invoke-Gh {
-            param([string[]]$GhArgs)
-            & gh @GhArgs
-            if ($LASTEXITCODE -ne 0) { throw "gh $($GhArgs -join ' ') failed with exit code $LASTEXITCODE" }
+          if ! gh release view "$TAG" > /dev/null 2>&1; then
+            cat > notes.md <<NOTES
+          Node.js ${TAG} built from source on Windows as a **shared** library (\`libnode.dll\`).
+
+          | Asset | Contents |
+          | --- | --- |
+          | \`libnode-win-<arch>.zip\` | \`out/Release/libnode.dll\` + \`libnode.lib\`, public embedder headers (\`src/\`, \`deps/v8/include\`, \`deps/uv/include\`, zlib), \`config.gypi\`, \`deps/npm\`, \`LICENSE\`, \`BUILD-INFO.json\` |
+          | \`libnode-win-<arch>.zip.sha256\` | SHA-256 of the zip (uploaded last: marks the arch as finished) |
+          | \`libnode-win-<arch>-pdb.zip\` | Debug symbols (\`libnode.pdb\`), optional |
+
+          The zip keeps the Node.js source-tree layout, so it can be used directly as \`NODE_SOURCE_DIR\`
+          (node_python_bridge: \`NODEBRIDGE_LIBNODE_REPO=${GITHUB_REPOSITORY}\`, \`NODEBRIDGE_LIBNODE_TAG=${TAG}\`).
+          Architectures: x64, arm64, and x86 for Node.js <= 22.
+          NOTES
+            if ! gh release create "$TAG" --target "$TARGET_SHA" --title "Node.js $TAG (shared build, Windows)" \
+                 --notes-file notes.md --latest=false; then
+              gh release view "$TAG" > /dev/null 2>&1 || { echo "::error::Cannot create release $TAG"; exit 1; }
+              echo "Release $TAG was created by another run; reusing it"
+            fi
+          fi
+
+          upload() {
+            for try in 1 2 3; do
+              echo "Uploading $(basename "$1") (attempt $try)"
+              if gh release upload "$TAG" "$1" --clobber; then return 0; fi
+              sleep $((10 * try))
+            done
+            echo "::error::Upload of $1 failed"; return 1
           }
-          function Test-Release {
-            gh release view $tag *> $null
-            return ($LASTEXITCODE -eq 0)
-          }
+          for z in "${mains[@]}"; do
+            base=${z%.zip}
+            # Remove the "finished" marker first so a half-updated arch is never marked complete.
+            gh release delete-asset "$TAG" "$(basename "$z").sha256" --yes > /dev/null 2>&1 || true
+            if [ -f "$base-pdb.zip" ]; then
+              upload "$base-pdb.zip"
+              upload "$base-pdb.zip.sha256"
+            fi
+            upload "$z"
+            upload "$z.sha256"
+          done
+          url=$(gh release view "$TAG" --json url --jq .url)
+          echo "Published $url" | tee -a "$GITHUB_STEP_SUMMARY"
 
-          if (-not (Test-Release)) {
-            $notes = @"
-          Node.js $tag built from source on Windows as a **shared** library (``libnode.dll``).
-
-          Each ``node-$tag-win-<arch>-shared`` asset is a zip of the whole build directory
-          (source, headers such as ``deps/v8/include`` and ``deps/uv/include``, and ``out/Release``
-          including ``libnode.dll``). The zip contains a top-level ``node`` folder.
-
-          **Split archives:** GitHub limits release assets to 2 GiB. If you see files named
-          ``node-$tag-win-<arch>-shared.zip.001``, ``.002``, ... instead of a single ``.zip``,
-          join them into one zip before extracting:
-
-          - Windows cmd: ``copy /b node-$tag-win-<arch>-shared.zip.001 + node-$tag-win-<arch>-shared.zip.002 node-$tag-win-<arch>-shared.zip``
-            (list every part in order)
-          - PowerShell / Linux / macOS: ``cat node-$tag-win-<arch>-shared.zip.0* > node-$tag-win-<arch>-shared.zip``
-          - Or extract with 7-Zip directly: ``7z x node-$tag-win-<arch>-shared.zip.001`` (keep all parts in one folder)
-
-          Verify the joined zip against ``node-$tag-win-<arch>-shared.sha256.txt``.
-          "@
-            $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
-            Set-Content -Path $notesFile -Value $notes -Encoding utf8
-            gh release create $tag --target $env:TARGET_SHA --title "Node.js $tag (shared build, Windows)" --notes-file $notesFile --latest=false
-            if ($LASTEXITCODE -ne 0) {
-              # The x64 and arm64 builds can race to create the same release.
-              if (-not (Test-Release)) { throw "Cannot create release $tag" }
-              Write-Host "Release $tag was created by another run; reusing it"
-            }
-          }
-
-          # Remove stale assets of this arch (e.g. more parts than this time), then upload.
-          $existing = gh release view $tag --json assets --jq '.assets[].name'
-          if ($LASTEXITCODE -ne 0) { throw "Cannot list assets of release $tag" }
-          foreach ($asset in $existing) {
-            if ($asset -and $asset.StartsWith($prefix)) {
-              Write-Host "Deleting old asset $asset"
-              Invoke-Gh @('release', 'delete-asset', $tag, $asset, '--yes')
-            }
-          }
-
-          $sumName = "$env:ASSET_NAME.sha256.txt"
-          $data = Get-ChildItem $env:ASSETS_DIR -File | Where-Object { $_.Name -ne $sumName } | Sort-Object Name
-          $ordered = @($data) + @(Get-Item (Join-Path $env:ASSETS_DIR $sumName))
-          foreach ($f in $ordered) {
-            for ($try = 1; $try -le 3; $try++) {
-              Write-Host "Uploading $($f.Name) (attempt $try)"
-              gh release upload $tag $f.FullName --clobber
-              if ($LASTEXITCODE -eq 0) { break }
-              if ($try -eq 3) { throw "Upload of $($f.Name) failed" }
-              Start-Sleep -Seconds (10 * $try)
-            }
-          }
-
-          $url = gh release view $tag --json url --jq .url
-          "Published $url" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
-          Write-Host "Published $url"
+      - name: Fail if an architecture failed
+        if: needs.build.result != 'success'
+        run: |
+          echo "::error::At least one architecture failed to build (build result: ${{ needs.build.result }}); the others were published."
+          exit 1

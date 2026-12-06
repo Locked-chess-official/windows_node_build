@@ -1,115 +1,107 @@
 # windows_node_build
 
-Builds [Node.js](https://github.com/nodejs/node) from source on Windows as a **shared library** (`libnode.dll`), zips the **whole** Node.js source/build directory (including the V8 and libuv headers), and publishes the zip to a GitHub Release named after the Node.js version.
+Builds [Node.js](https://github.com/nodejs/node) from source on Windows as a **shared library** (`libnode.dll`) for **x64, arm64 and x86**, packs a **trimmed** zip per architecture (the embedder headers, `libnode.dll`/`libnode.lib`, `config.gypi` and npm), and publishes the zips to a GitHub Release named after the Node.js version.
+
+The zips are consumed by [node_python_bridge](https://github.com/Locked-chess-official/node_python_bridge) (`tools/fetch_libnode.py`, `NODEBRIDGE_LIBNODE_REPO=Locked-chess-official/windows_node_build`), but they work for any embedder.
 
 ## Workflows
 
 | Workflow | File | Purpose |
 | --- | --- | --- |
-| Build Node.js (shared, Windows) | [`build-node-shared.yml`](.github/workflows/build-node-shared.yml) | Builds one Node.js ref for one architecture and publishes it. Manual trigger only. |
-| Detect new Node.js releases | [`detect-node-releases.yml`](.github/workflows/detect-node-releases.yml) | Runs monthly; starts the build workflow for every stable Node.js version that has not been built yet. |
+| Build Node.js (shared, Windows) | [`build-node-shared.yml`](.github/workflows/build-node-shared.yml) | Builds one Node.js ref for one or all architectures and publishes it. Manual trigger only. |
+| Detect new Node.js releases | [`detect-node-releases.yml`](.github/workflows/detect-node-releases.yml) | Runs monthly; starts the build workflow for every supported LTS version / architecture that has not been built yet. |
 
-### Build workflow
+## Architectures
 
-On a `windows-2022` runner it:
+| Arch | Runner | Node.js versions | Notes |
+| --- | --- | --- | --- |
+| `x64` | `windows-2022` | all | NASM for OpenSSL asm |
+| `arm64` | `windows-11-arm` (native, default) or `windows-2022` (`arm64_mode: cross`) | >= 19 | no NASM |
+| `x86` | `windows-2022` | **<= 22 only** | Node.js 23 dropped 32-bit Windows; requesting x86 for 23+ fails, `arch: all` skips it |
 
-1. Sets up Python 3.12 and NASM (Visual Studio 2022, ClangCL and Rust are preinstalled on the runner image).
-2. Shallow-clones the requested Node.js tag into `C:\node`.
-3. Runs `vcbuild.bat release <arch> dll nosign` (plus `clang-cl` when needed) to build with `--shared`.
-4. Fails unless `out\Release\libnode.dll` exists.
-5. Removes the `Release` (and `Debug`) links that `vcbuild` creates in the source root, so nothing is packed twice. Only the links are removed, not `out\Release`.
-6. Zips the whole `C:\node` directory with 7-Zip into `node-<version>-win-<arch>-shared.zip`, and fails unless the zip contains `node\out\Release\libnode.dll`, `node\deps\v8\include\v8.h`, `node\deps\uv\include\uv.h` and `node\src\node.h`.
-7. Uploads the result as a workflow artifact (kept 7 days).
-8. If `node_ref` is a version tag such as `v22.12.0`, creates the GitHub Release/tag with that name (if missing) and uploads the zip plus a SHA-256 checksum file.
+ClangCL is used for Node.js >= 24 (required upstream; `vcbuild.bat` forces it anyway). Node.js >= 26 also needs Rust (`deps/crates`, Temporal): it is preinstalled on the x64 image and installed with rustup when missing.
 
-Run it from **Actions → Build Node.js (shared, Windows) → Run workflow**. Inputs:
+## Build workflow
+
+1. `resolve` (ubuntu): normalises `node_ref`, reads `NODE_MAJOR_VERSION` from the tag, decides ClangCL and the architecture matrix.
+2. `build` (one job per arch, `fail-fast: false`, `timeout-minutes: 355`, build step 340 min):
+   picks the drive with the most free space, shallow-clones Node.js, sets up Python 3.12 / NASM / Rust,
+   applies build fixes that the release still needs (see below), runs
+   `vcbuild.bat release <arch> dll nosign [clang-cl]`, then `scripts/package_libnode.py`
+   (which also checks that `libnode.dll` is a PE image of the right machine type) and uploads the zips as an artifact (14 days).
+3. `publish` (ubuntu, the only job with `contents: write`): creates the release if needed and uploads every architecture that built; it then fails if any architecture failed.
+
+Inputs:
 
 | Input | Default | Description |
 | --- | --- | --- |
-| `node_ref` | `v22.12.0` | Node.js tag or branch to build. Only tags matching `vX.Y.Z` are published (`22.12.0` is accepted as `v22.12.0`). |
-| `arch` | `x64` | `x64` or `arm64` (arm64 is cross-compiled on the x64 runner). |
-| `use_clang` | `auto` | `auto`: use ClangCL only for Node.js >= 24 (required there); `true`: always; `false`: never. |
-| `publish` | `true` | Publish to a GitHub Release (ignored, with a warning, if `node_ref` is not a version tag). |
+| `node_ref` | `v24.11.1` | Node.js tag or branch. Only `vX.Y.Z` tags are published (`24.11.1` is accepted as `v24.11.1`). |
+| `arch` | `all` | `all`, `x64`, `x86` or `arm64`. |
+| `arm64_mode` | `native` | `native` (windows-11-arm) or `cross` (cross-compile on windows-2022). |
+| `use_clang` | `auto` | `auto`: ClangCL for Node.js >= 24; `true` / `false`. |
+| `include_npm` | `true` | Put `deps/npm` into the zip. |
+| `publish` | `true` | Publish to the release (ignored for non-tag refs). |
 
-There is no `push` trigger: a build takes hours and would overwrite releases. Only one build per `node_ref` + `arch` runs at a time.
+### Build fixes applied to released versions
 
-### Release layout
+- **`synchronization.lib` for Rust std** (Node.js 26.x with Rust >= 1.100): the Rust standard library now uses `WaitOnAddress` / `WakeByAddressSingle` / `WakeByAddressAll`, and `deps/crates/crates.gyp` did not link `synchronization.lib`, so linking `mksnapshot` failed. Fixed upstream in [nodejs/node#67590](https://github.com/nodejs/node/pull/67590); the workflow adds `-lsynchronization` only when the tree lacks it.
 
-- **Tag / release name:** the Node.js version tag, e.g. `v22.12.0`. The tag points at the commit of this repository that ran the build workflow (it is *this* repository's tag, not Node.js's).
-- **Assets** (one set per architecture, so `x64` and `arm64` coexist in one release):
-  - `node-v22.12.0-win-x64-shared.zip`
-  - `node-v22.12.0-win-x64-shared.sha256.txt` (SHA-256 of the complete zip; uploaded last, it marks the build as finished)
-- Re-running a build for the same version and architecture replaces its assets.
+## Release layout
 
-### Large builds: split archives (2 GiB limit)
+- **Tag / release:** the Node.js version, e.g. `v24.11.1` (a tag of *this* repository, pointing at the commit that ran the build). Releases are created with `--latest=false`; `fetch_libnode.py` picks the newest `vX.Y.Z` release that has the requested asset.
+- **Assets per architecture:**
+  - `libnode-win-<arch>.zip` (`x64`, `arm64`, `x86`)
+  - `libnode-win-<arch>.zip.sha256` (uploaded last: marks the architecture as finished)
+  - `libnode-win-<arch>-pdb.zip` (+ `.sha256`): debug symbols, optional
+- Re-running a build replaces the assets of that architecture.
 
-GitHub release assets are limited to 2 GiB per file, and the zip contains the whole build directory (including intermediate object files), so it can be larger than that. If the zip is bigger than 1900 MiB it is split into raw parts instead:
+### What is in `libnode-win-<arch>.zip`
 
-```
-node-v22.12.0-win-x64-shared.zip.001
-node-v22.12.0-win-x64-shared.zip.002
-...
-```
+The zip keeps the Node.js **source-tree layout** (no top-level folder), so the extracted directory can be used directly as `NODE_SOURCE_DIR`:
 
-Download **all** parts into one folder, then join them:
+| Path | Why |
+| --- | --- |
+| `out/Release/libnode.dll` | the shared library (runtime) |
+| `out/Release/libnode.lib` | import library (link time) |
+| `src/node.h`, `node_api.h`, `node_api_types.h`, `js_native_api*.h`, `node_buffer.h`, `node_object_wrap.h`, `node_version.h` | public embedder headers |
+| `deps/v8/include/` (public V8, cppgc, libplatform headers) | `node.h` includes `v8.h` / `v8-platform.h` |
+| `deps/uv/include/` | libuv headers (`uv.h`) |
+| `deps/zlib/zlib.h`, `zconf.h` | public zlib headers |
+| `config.gypi`, `common.gypi` | build configuration (V8 defines such as pointer compression are derived from it) |
+| `deps/npm/` (without `docs/`, `man/`) | npm CLI, for `python -m nodebridge npm ...` |
+| `LICENSE`, `BUILD-INFO.json` | Node.js licence; version, arch, ClangCL, commit, run id |
+
+The header list is taken from Node.js' own `tools/install.py` (the files `install.py install --headers-only` installs as `include/node/`), so it follows upstream. **Not included:** object files, static intermediate libraries, `node.exe`, tests, generated sources, OpenSSL headers (`--with-openssl` adds them) and the PDB (separate asset). Size: roughly 25-40 MiB zipped per arch (libnode.dll ~70-90 MiB uncompressed, headers ~1.3 MiB, npm ~11 MiB) instead of several GiB for the whole tree, so archives are never split.
+
+Package locally after a build:
 
 ```bat
-:: Windows cmd (list every part in order)
-copy /b node-v22.12.0-win-x64-shared.zip.001 + node-v22.12.0-win-x64-shared.zip.002 node-v22.12.0-win-x64-shared.zip
+python scripts\package_libnode.py --node-dir C:\node --arch x64 --out dist\libnode-win-x64.zip --pdb-zip dist\libnode-win-x64-pdb.zip
 ```
 
-```sh
-# Linux / macOS / Git Bash / PowerShell (Unix tools)
-cat node-v22.12.0-win-x64-shared.zip.0* > node-v22.12.0-win-x64-shared.zip
-```
+## Monthly detection workflow
 
-You can also extract directly with 7-Zip: `7z x node-v22.12.0-win-x64-shared.zip.001`.
-Check the joined zip against `node-v22.12.0-win-x64-shared.sha256.txt` (`sha256sum -c`, or `Get-FileHash -Algorithm SHA256` on Windows).
+Runs at 03:17 UTC on the 1st of every month and on demand (`dry_run` only reports).
 
-The workflow artifact (not the release) contains the same files, so a downloaded artifact is a zip that contains the zip (or its parts): extract twice.
+**Stable versions** (rule at the top of the workflow): lines from [`schedule.json`](https://raw.githubusercontent.com/nodejs/Release/main/schedule.json) with `lts` <= today <= `end`, newest release of each from [`index.json`](https://nodejs.org/dist/index.json).
 
-### What is in the zip
-
-The zip has a top-level `node` folder:
-
-| Path | Description |
-| --- | --- |
-| `node\out\Release\libnode.dll` | The Node.js shared library |
-| `node\out\Release\libnode.lib` | Import library for linking against `libnode.dll` |
-| `node\out\Release\node.exe` | Executable linked against `libnode.dll` |
-| `node\src\` | Node.js embedder headers (`node.h`, `node_api.h`, ...) |
-| `node\deps\v8\include\` | V8 headers |
-| `node\deps\uv\include\` | libuv headers |
-
-### Monthly detection workflow
-
-Runs at 03:17 UTC on the 1st of every month and on demand (**Actions → Detect new Node.js releases → Run workflow**; the `dry_run` input only reports what would be built).
-
-**What counts as a "stable" version** (the rule is documented at the top of the workflow file; edit the *Compute stable versions* step to change it):
-
-1. Take the lines from [`schedule.json`](https://raw.githubusercontent.com/nodejs/Release/main/schedule.json) that are supported LTS lines today: `lts` date <= today <= `end` date (Active LTS and Maintenance LTS). "Current" lines and end-of-life lines are ignored.
-2. For each such line, take its newest release from [`index.json`](https://nodejs.org/dist/index.json).
-
-For each of those versions (and each architecture in `ARCHES`, default `x64`; change it at the top of the workflow file), it starts the build workflow unless:
-
-- the release `<version>` already has the `node-<version>-win-<arch>-shared.sha256.txt` asset (built), or
-- a build for that version and architecture is already queued or running.
+For each version and each architecture in `ARCHES` (default `x64 x86 arm64`; x86 is skipped for Node.js >= 23, arm64 for < 19) it starts the build unless `libnode-win-<arch>.zip.sha256` is already in the release or a build for that version (that arch, or `all`) is queued / running.
 
 ## Repository setup
 
-- **Settings → Actions → General → Workflow permissions** must be **Read and write permissions** (or at least allow the permissions requested by the workflows: `contents: write` for building, `actions: write` for detection).
-- Scheduled workflows run only from the default branch, so push the workflows to the default branch first. GitHub disables scheduled workflows in a repository after 60 days without activity; re-enable them in the Actions tab if that happens.
-- GitHub-hosted runners limit a job to 6 hours; the workflow uses `timeout-minutes: 360`.
+- **Settings → Actions → General → Workflow permissions**: allow the permissions requested by the workflows (`contents: write` for the publish job, `actions: write` for detection).
+- Scheduled workflows run only from the default branch and are disabled after 60 days without activity.
+- GitHub-hosted jobs are limited to 6 hours; builds use `timeout-minutes: 355`.
+- `windows-11-arm` runners are available for public repositories; for a private repository use `arm64_mode: cross`.
 
 ## Building locally
 
-Install Visual Studio 2022 (17.14) or 2026 with the "Desktop development with C++" workload (Node.js 24+ also needs the ClangCL components), Python 3 and NASM (Rust for Node.js 26+), then:
+Visual Studio 2022 (17.14) or 2026 with "Desktop development with C++" and the ClangCL components (Node.js 24+), Python 3, NASM (x64/x86), Rust (Node.js 26+):
 
 ```bat
-git clone --depth 1 --branch v22.12.0 https://github.com/nodejs/node.git
+git clone --depth 1 --branch v24.11.1 https://github.com/nodejs/node.git
 cd node
-vcbuild.bat release x64 dll nosign
-dir out\Release\libnode.dll
+vcbuild.bat release x64 dll
 ```
 
-See the official [BUILDING.md](https://github.com/nodejs/node/blob/main/BUILDING.md#windows) for the complete list of prerequisites.
+See the official [BUILDING.md](https://github.com/nodejs/node/blob/main/BUILDING.md#windows).
