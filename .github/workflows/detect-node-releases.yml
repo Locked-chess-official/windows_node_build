@@ -1,0 +1,116 @@
+name: Detect new Node.js releases
+
+# Runs monthly (and on demand). For every "stable" Node.js version (rule below)
+# that has no finished build in this repository's Releases yet, it starts
+# build-node-shared.yml.
+#
+# STABLE RULE (edit the "Compute stable versions" step to change it):
+#   A Node.js major line is "supported LTS" today when, in
+#   https://raw.githubusercontent.com/nodejs/Release/main/schedule.json,
+#   it has an "lts" date <= today <= its "end" date (Active LTS + Maintenance LTS).
+#   "Stable version" = the newest release of each such line in
+#   https://nodejs.org/dist/index.json.
+#   Odd-numbered "Current" lines and end-of-life lines are ignored.
+
+on:
+  schedule:
+    - cron: "17 3 1 * *" # 03:17 UTC on the 1st of every month
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Only report what would be built; do not start any build"
+        required: false
+        default: false
+        type: boolean
+
+# actions: write lets GITHUB_TOKEN start workflow runs (workflow_dispatch).
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: detect-node-releases
+  cancel-in-progress: false
+
+env:
+  BUILD_WORKFLOW: build-node-shared.yml
+  # Space-separated architectures to build for each new version (x64 and/or arm64).
+  ARCHES: "x64"
+
+jobs:
+  detect:
+    name: Detect and trigger builds
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Compute stable versions
+        id: versions
+        run: |
+          set -euo pipefail
+          today=$(date -u +%F)
+          curl -fsSL --retry 3 https://nodejs.org/dist/index.json -o index.json
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/nodejs/Release/main/schedule.json -o schedule.json
+
+          # Supported LTS lines: started LTS and not yet end-of-life.
+          majors=$(jq -r --arg today "$today" \
+            'to_entries[] | select(.value.lts != null and .value.lts <= $today and .value.end >= $today) | .key | ltrimstr("v")' \
+            schedule.json | sort -n)
+
+          : > versions.txt
+          for major in $majors; do
+            # Newest release of that major (index.json only lists real releases, no pre-releases).
+            version=$(jq -r --arg m "v${major}." \
+              '[.[] | select((.version | startswith($m)) and (.version | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$")))]
+               | max_by(.version | ltrimstr("v") | split(".") | map(tonumber)) | .version // empty' index.json)
+            if [ -n "$version" ]; then echo "$version" >> versions.txt; fi
+          done
+
+          if [ ! -s versions.txt ]; then
+            echo "::error::No supported LTS versions found (today=$today)"
+            exit 1
+          fi
+          echo "Today (UTC): $today"
+          echo "Stable versions:"; cat versions.txt
+
+      - name: Trigger missing builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+
+          # Display names of builds that are queued / running right now (see run-name in the build workflow).
+          : > active.txt
+          for status in queued in_progress waiting pending requested; do
+            gh run list --workflow "$BUILD_WORKFLOW" --status "$status" --limit 100 \
+              --json displayTitle --jq '.[].displayTitle' >> active.txt
+          done
+
+          {
+            echo "## Node.js release detection"
+            echo
+            echo "| Version | Arch | Result |"
+            echo "| --- | --- | --- |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          while read -r version; do
+            for arch in $ARCHES; do
+              asset_prefix="node-${version}-win-${arch}-shared"
+              # A build counts as finished when its checksum file (uploaded last) is in the release.
+              assets=$(gh release view "$version" --json assets --jq '.assets[].name' 2>/dev/null || true)
+              if grep -qxF "${asset_prefix}.sha256.txt" <<< "$assets"; then
+                result="already built"
+              elif grep -qxF "Build Node.js ${version} (${arch})" active.txt; then
+                result="build already queued or running"
+              elif [ "${DRY_RUN:-false}" = "true" ]; then
+                result="would trigger build (dry run)"
+              else
+                gh workflow run "$BUILD_WORKFLOW" --ref "$GITHUB_REF_NAME" \
+                  -f node_ref="$version" -f arch="$arch" -f use_clang=auto -f publish=true
+                result="build triggered"
+              fi
+              echo "$version $arch: $result"
+              echo "| $version | $arch | $result |" >> "$GITHUB_STEP_SUMMARY"
+            done
+          done < versions.txt

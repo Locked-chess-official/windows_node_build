@@ -1,0 +1,354 @@
+name: Build Node.js (shared, Windows)
+
+# Builds Node.js from source on Windows as a shared library (libnode.dll),
+# zips the WHOLE source/build directory, and publishes the zip to a GitHub
+# Release named after the Node.js version tag (for example v22.12.0).
+#
+# Builds take hours, so this workflow is manual-only (no push trigger). The
+# companion workflow "detect-node-releases.yml" starts it automatically.
+
+run-name: ${{ format('Build Node.js {0} ({1})', inputs.node_ref, inputs.arch) }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      node_ref:
+        description: "Node.js tag or branch to build (e.g. v22.12.0). Only tags like vX.Y.Z are published."
+        required: true
+        default: "v22.12.0"
+        type: string
+      arch:
+        description: "Target architecture"
+        required: true
+        default: "x64"
+        type: choice
+        options:
+          - x64
+          - arm64
+      use_clang:
+        description: "Use ClangCL: auto = only for Node.js >= 24 (required there), true = always, false = never"
+        required: true
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - "true"
+          - "false"
+      publish:
+        description: "Publish the zip to a GitHub Release (only when node_ref is a version tag like v22.12.0)"
+        required: true
+        default: true
+        type: boolean
+
+# contents: write is needed to create the tag/release and upload assets.
+permissions:
+  contents: write
+
+# One build per Node.js ref + architecture at a time; never cancel a running build.
+concurrency:
+  group: build-node-${{ inputs.node_ref }}-${{ inputs.arch }}
+  cancel-in-progress: false
+
+env:
+  NODE_DIR: C:\node
+  # GitHub release assets are limited to 2 GiB per file. Zips larger than
+  # this are split into parts of this size (value in MiB; 1900 MiB < 2 GiB).
+  MAX_ASSET_MIB: "1900"
+
+jobs:
+  build:
+    name: Build libnode.dll
+    runs-on: windows-2022
+    timeout-minutes: 360
+
+    steps:
+      - name: Resolve parameters
+        shell: pwsh
+        env:
+          IN_NODE_REF: ${{ inputs.node_ref }}
+          IN_ARCH: ${{ inputs.arch }}
+          IN_PUBLISH: ${{ inputs.publish }}
+        run: |
+          $ref = $env:IN_NODE_REF.Trim()
+          if ($ref -notmatch '^[A-Za-z0-9._/-]+$') {
+            Write-Error "Invalid node_ref: '$ref'"
+            exit 1
+          }
+          # Accept "22.12.0" as a shorthand for "v22.12.0".
+          if ($ref -match '^\d+\.\d+\.\d+$') { $ref = "v$ref" }
+          $isRelease = $ref -match '^v\d+\.\d+\.\d+$'
+
+          $publish = ($env:IN_PUBLISH -eq 'true')
+          if ($publish -and -not $isRelease) {
+            Write-Host "::warning::node_ref '$ref' is not a version tag (vX.Y.Z); the build will run but nothing will be published."
+            $publish = $false
+          }
+
+          $safe = $ref -replace '[^A-Za-z0-9._-]', '-'
+          $name = "node-$safe-win-$env:IN_ARCH-shared"
+
+          "NODE_REF=$ref"                              >> $env:GITHUB_ENV
+          "ARCH=$env:IN_ARCH"                          >> $env:GITHUB_ENV
+          "ASSET_NAME=$name"                           >> $env:GITHUB_ENV
+          "PUBLISH_RELEASE=$($publish.ToString().ToLower())" >> $env:GITHUB_ENV
+
+          Write-Host "node_ref=$ref arch=$env:IN_ARCH asset=$name publish=$publish"
+
+      - name: Enable long paths for git
+        shell: pwsh
+        run: git config --system core.longpaths true
+
+      - name: Checkout this repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # NASM is needed for OpenSSL assembler modules; not needed for ARM64 targets.
+      - name: Set up NASM
+        if: inputs.arch == 'x64'
+        uses: ilammy/setup-nasm@v1
+
+      - name: Clone Node.js source
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch "$env:NODE_REF" https://github.com/nodejs/node.git $env:NODE_DIR
+          if ($LASTEXITCODE -ne 0) { Write-Error "Cannot clone Node.js ref '$env:NODE_REF'"; exit 1 }
+          git -C $env:NODE_DIR log -1 --oneline
+
+          $header = Get-Content (Join-Path $env:NODE_DIR 'src\node_version.h') -Raw
+          if ($header -notmatch '#define\s+NODE_MAJOR_VERSION\s+(\d+)') {
+            Write-Error "Cannot read NODE_MAJOR_VERSION from src\node_version.h"
+            exit 1
+          }
+          $major = [int]$Matches[1]
+          Write-Host "Node.js major version: $major"
+
+          # ClangCL: Node.js >= 24 requires it on Windows (vcbuild.bat also forces it).
+          $mode = '${{ inputs.use_clang }}'
+          switch ($mode) {
+            'true'  { $clang = $true }
+            'false' { $clang = $false }
+            default { $clang = ($major -ge 24) }
+          }
+          Write-Host "use_clang=$mode -> clang-cl: $clang"
+          "USE_CLANG=$($clang.ToString().ToLower())" >> $env:GITHUB_ENV
+
+      - name: Show toolchain
+        shell: pwsh
+        run: |
+          # Node.js 26+ needs Rust (Temporal); the windows-2022 image ships it.
+          python --version
+          if (Get-Command cargo -ErrorAction SilentlyContinue) { cargo --version } else { Write-Host "::warning::cargo not found (needed by Node.js 26+)" }
+          if ($env:ARCH -eq 'arm64' -and (Get-Command rustup -ErrorAction SilentlyContinue)) {
+            rustup target add aarch64-pc-windows-msvc
+          }
+
+      - name: Build Node.js as shared library (vcbuild dll)
+        shell: cmd
+        working-directory: C:\node
+        run: |
+          set EXTRA=
+          if /I "%USE_CLANG%"=="true" set EXTRA=clang-cl
+          call vcbuild.bat release %ARCH% dll nosign %EXTRA%
+          if errorlevel 1 exit /b 1
+
+      - name: Verify libnode.dll exists
+        shell: pwsh
+        run: |
+          $release = Join-Path $env:NODE_DIR 'out\Release'
+          $dll = Join-Path $release 'libnode.dll'
+          if (-not (Test-Path $dll)) {
+            Write-Host "::error::libnode.dll not found: $dll"
+            Get-ChildItem $release -File -ErrorAction SilentlyContinue | Select-Object Name, Length | Format-Table
+            exit 1
+          }
+          Get-Item $dll | Select-Object FullName, Length | Format-List
+          if (Test-Path (Join-Path $release 'libnode.lib')) { Write-Host "libnode.lib was also generated" }
+
+      # vcbuild creates C:\node\Release (and sometimes Debug) as links to
+      # out\<config>. Remove the links only (never their targets) so nothing is packed twice.
+      - name: Remove Release/Debug links created by vcbuild
+        shell: pwsh
+        run: |
+          foreach ($name in @('Release', 'Debug')) {
+            $link = Join-Path $env:NODE_DIR $name
+            $item = Get-Item $link -Force -ErrorAction SilentlyContinue
+            if ($null -eq $item) { continue }
+            if ($item.LinkType) {
+              Write-Host "Removing link $link ($($item.LinkType)) -> $($item.Target)"
+              cmd /c rmdir "$link"
+              if (Test-Path $link) { Write-Error "Cannot remove link $link"; exit 1 }
+            } else {
+              Write-Host "$link is not a link; keeping it"
+            }
+          }
+
+      - name: Package whole Node.js directory as zip
+        id: pkg
+        shell: pwsh
+        run: |
+          $outDir = Join-Path $env:GITHUB_WORKSPACE 'release-assets'
+          New-Item -ItemType Directory -Force $outDir | Out-Null
+          $zip = Join-Path $outDir "$env:ASSET_NAME.zip"
+
+          7z a -tzip -mx=5 "$zip" $env:NODE_DIR
+          if ($LASTEXITCODE -ne 0) { Write-Error "7z failed with exit code $LASTEXITCODE"; exit 1 }
+
+          # Verify that the key files are inside the zip (paths are relative to C:\, i.e. node\...).
+          $listing = (7z l -ba "$zip") -join "`n"
+          if ($LASTEXITCODE -ne 0) { Write-Error "7z l failed"; exit 1 }
+          $required = @(
+            'node\out\Release\libnode.dll',
+            'node\deps\v8\include\v8.h',
+            'node\deps\uv\include\uv.h',
+            'node\src\node.h'
+          )
+          foreach ($f in $required) {
+            if (-not $listing.ToLowerInvariant().Contains($f)) {
+              Write-Error "Missing in zip: $f"
+              exit 1
+            }
+            Write-Host "Found in zip: $f"
+          }
+
+          $size = (Get-Item $zip).Length
+          Write-Host ("Zip size: {0:N0} bytes ({1:N2} GiB)" -f $size, ($size / 1GB))
+
+          # Checksum of the complete zip (before any splitting).
+          $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+          $sumFile = Join-Path $outDir "$env:ASSET_NAME.sha256.txt"
+          "$hash  $env:ASSET_NAME.zip" | Out-File -Encoding ascii $sumFile
+
+          # GitHub release assets are limited to 2 GiB each: split big zips into raw parts
+          # (name.zip.001, name.zip.002, ...). Concatenating the parts gives back the zip.
+          $maxBytes = [int64]$env:MAX_ASSET_MIB * 1MB
+          $split = $size -gt $maxBytes
+          if ($split) {
+            Write-Host "Zip is larger than $env:MAX_ASSET_MIB MiB; splitting into parts"
+            $buffer = New-Object byte[] (16MB)
+            $in = [System.IO.File]::OpenRead($zip)
+            try {
+              $index = 1
+              while ($in.Position -lt $in.Length) {
+                $part = "{0}.{1:D3}" -f $zip, $index
+                $out = [System.IO.File]::Create($part)
+                try {
+                  $remaining = $maxBytes
+                  while ($remaining -gt 0) {
+                    $n = $in.Read($buffer, 0, [int][Math]::Min($buffer.Length, $remaining))
+                    if ($n -le 0) { break }
+                    $out.Write($buffer, 0, $n)
+                    $remaining -= $n
+                  }
+                } finally { $out.Dispose() }
+                $index++
+              }
+            } finally { $in.Dispose() }
+            Remove-Item $zip
+          }
+
+          # Check the part sizes and that the parts add up to the original size.
+          $files = Get-ChildItem $outDir -File | Where-Object { $_.Name -ne "$env:ASSET_NAME.sha256.txt" }
+          $total = ($files | Measure-Object Length -Sum).Sum
+          if ($total -ne $size) { Write-Error "Packaged size $total does not match zip size $size"; exit 1 }
+          foreach ($f in $files) {
+            if ($f.Length -gt 2GB - 1) { Write-Error "$($f.Name) exceeds the 2 GiB release asset limit"; exit 1 }
+          }
+          Get-ChildItem $outDir | Select-Object Name, Length | Format-Table
+
+          "split=$($split.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          "dir=$outDir" >> $env:GITHUB_OUTPUT
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ASSET_NAME }}
+          path: ${{ steps.pkg.outputs.dir }}
+          compression-level: 0
+          retention-days: 7
+
+      # Creates the release/tag for this Node.js version if needed and uploads the zip
+      # (or its parts). The tag points at the commit of this workflow run.
+      # The checksum file is uploaded LAST: the detect workflow treats it as the
+      # "build complete" marker.
+      - name: Publish GitHub Release
+        if: env.PUBLISH_RELEASE == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TARGET_SHA: ${{ github.sha }}
+          SPLIT: ${{ steps.pkg.outputs.split }}
+          ASSETS_DIR: ${{ steps.pkg.outputs.dir }}
+        run: |
+          $tag = $env:NODE_REF
+          $prefix = "$env:ASSET_NAME."
+
+          function Invoke-Gh {
+            param([string[]]$GhArgs)
+            & gh @GhArgs
+            if ($LASTEXITCODE -ne 0) { throw "gh $($GhArgs -join ' ') failed with exit code $LASTEXITCODE" }
+          }
+          function Test-Release {
+            gh release view $tag *> $null
+            return ($LASTEXITCODE -eq 0)
+          }
+
+          if (-not (Test-Release)) {
+            $notes = @"
+          Node.js $tag built from source on Windows as a **shared** library (``libnode.dll``).
+
+          Each ``node-$tag-win-<arch>-shared`` asset is a zip of the whole build directory
+          (source, headers such as ``deps/v8/include`` and ``deps/uv/include``, and ``out/Release``
+          including ``libnode.dll``). The zip contains a top-level ``node`` folder.
+
+          **Split archives:** GitHub limits release assets to 2 GiB. If you see files named
+          ``node-$tag-win-<arch>-shared.zip.001``, ``.002``, ... instead of a single ``.zip``,
+          join them into one zip before extracting:
+
+          - Windows cmd: ``copy /b node-$tag-win-<arch>-shared.zip.001 + node-$tag-win-<arch>-shared.zip.002 node-$tag-win-<arch>-shared.zip``
+            (list every part in order)
+          - PowerShell / Linux / macOS: ``cat node-$tag-win-<arch>-shared.zip.0* > node-$tag-win-<arch>-shared.zip``
+          - Or extract with 7-Zip directly: ``7z x node-$tag-win-<arch>-shared.zip.001`` (keep all parts in one folder)
+
+          Verify the joined zip against ``node-$tag-win-<arch>-shared.sha256.txt``.
+          "@
+            $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+            Set-Content -Path $notesFile -Value $notes -Encoding utf8
+            gh release create $tag --target $env:TARGET_SHA --title "Node.js $tag (shared build, Windows)" --notes-file $notesFile --latest=false
+            if ($LASTEXITCODE -ne 0) {
+              # The x64 and arm64 builds can race to create the same release.
+              if (-not (Test-Release)) { throw "Cannot create release $tag" }
+              Write-Host "Release $tag was created by another run; reusing it"
+            }
+          }
+
+          # Remove stale assets of this arch (e.g. more parts than this time), then upload.
+          $existing = gh release view $tag --json assets --jq '.assets[].name'
+          if ($LASTEXITCODE -ne 0) { throw "Cannot list assets of release $tag" }
+          foreach ($asset in $existing) {
+            if ($asset -and $asset.StartsWith($prefix)) {
+              Write-Host "Deleting old asset $asset"
+              Invoke-Gh @('release', 'delete-asset', $tag, $asset, '--yes')
+            }
+          }
+
+          $sumName = "$env:ASSET_NAME.sha256.txt"
+          $data = Get-ChildItem $env:ASSETS_DIR -File | Where-Object { $_.Name -ne $sumName } | Sort-Object Name
+          $ordered = @($data) + @(Get-Item (Join-Path $env:ASSETS_DIR $sumName))
+          foreach ($f in $ordered) {
+            for ($try = 1; $try -le 3; $try++) {
+              Write-Host "Uploading $($f.Name) (attempt $try)"
+              gh release upload $tag $f.FullName --clobber
+              if ($LASTEXITCODE -eq 0) { break }
+              if ($try -eq 3) { throw "Upload of $($f.Name) failed" }
+              Start-Sleep -Seconds (10 * $try)
+            }
+          }
+
+          $url = gh release view $tag --json url --jq .url
+          "Published $url" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          Write-Host "Published $url"
