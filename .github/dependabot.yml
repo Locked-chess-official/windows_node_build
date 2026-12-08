@@ -1,0 +1,13 @@
+# Dependabot: weekly update PRs for GitHub Actions used in .github/workflows.
+# Node.js source tags built by build-node-shared.yml are chosen explicitly and are not managed here.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      github-actions:
+        patterns:
+          - "*"
