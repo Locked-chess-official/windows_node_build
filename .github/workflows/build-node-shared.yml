@@ -329,10 +329,27 @@ jobs:
                     '--info', 'cross_compiled=${{ matrix.cross }}',
                     '--info', 'build_repo=${{ github.repository }}',
                     '--info', 'build_run=${{ github.run_id }}',
-                    '--require-node-exe')
+                    '--require-node-exe', '--require-node-def', '--require-node-dll', '--require-node-fwd-lib')
           if ($env:INCLUDE_NPM -ne 'true') { $pyArgs += '--no-npm' }
           python @pyArgs
           if ($LASTEXITCODE -ne 0) { Write-Error "packaging failed"; exit 1 }
+          # The zip must ship node.def (gen_node_def output), the forwarder node.dll built from it and
+          # node_fwd.lib (import library of that node.dll). The build's own node.lib (import library of
+          # node.exe) is deliberately not shipped.
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead((Join-Path $out "$env:ASSET_BASE.zip"))
+          try {
+            $names = $zip.Entries | ForEach-Object { $_.FullName }
+            $bi = $zip.Entries | Where-Object { $_.FullName -eq 'BUILD-INFO.json' }
+            $info = (New-Object System.IO.StreamReader($bi.Open())).ReadToEnd() | ConvertFrom-Json
+          } finally { $zip.Dispose() }
+          foreach ($want in 'out/Release/node.def', 'out/Release/node.dll', 'out/Release/node_fwd.lib') {
+            if ($names -notcontains $want) { Write-Error "$want is missing from the zip"; exit 1 }
+          }
+          foreach ($flag in 'includes_node_def', 'includes_node_dll', 'includes_node_fwd_lib') {
+            if (-not $info.$flag) { Write-Error "BUILD-INFO.json: $flag is not true"; exit 1 }
+          }
+          Write-Host "zip ships node.def ($($info.node_def_entries) forwarders), node.dll and node_fwd.lib"
           # Smoke-test node.exe from the extracted zip (libnode.dll beside it). Skipped when
           # cross-compiling (an arm64 exe cannot run on the x64 runner).
           if ('${{ matrix.cross }}' -ne 'true') {

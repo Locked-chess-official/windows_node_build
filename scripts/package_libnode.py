@@ -12,6 +12,9 @@ but only with the files an embedder needs:
     deps/zlib/zlib.h  deps/zlib/zconf.h
     out/Release/libnode.dll  out/Release/libnode.lib
     out/Release/node.exe                                  (node CLI linked to libnode.dll, beside it)
+    out/Release/node.def                                  (gen_node_def output: node.exe's forwarders)
+    out/Release/node.dll                                  (forwarder DLL built from node.def, see below)
+    out/Release/node_fwd.lib                              (import library of that node.dll)
     deps/npm/**                                           (npm CLI, unless --no-npm)
 
 The header set is taken from Node.js' own `tools/install.py` (the same files
@@ -20,7 +23,11 @@ follows upstream when headers are added or removed. Object files, static
 intermediate libraries, test binaries and generated sources are NOT included.
 node.exe (the CLI that `vcbuild ... dll` links against libnode.dll) is stored
 next to libnode.dll so it runs straight from the extracted tree (--no-node-exe
-leaves it out). The PDBs (libnode.pdb, node.pdb) can be written to a separate
+leaves it out). node.def is the module-definition file tools/gen_node_def.cc writes
+in every shared build; the forwarder node.dll (no code, no imports, every export
+`name = libnode.name`) and node_fwd.lib (its import library, import members name
+node.dll) are built from it here and validated before packaging. The build's own
+node.lib is the import library of node.exe and is not shipped. The PDBs (libnode.pdb, node.pdb) can be written to a separate
 zip (--pdb-zip).
 
 Usage (from anywhere):
@@ -30,11 +37,16 @@ from __future__ import annotations
 
 import argparse
 import ast
+import glob
 import hashlib
 import importlib.util
 import json
 import os
+import re
+import shutil
 import struct
+import subprocess
+import tempfile
 import sys
 import zipfile
 from pathlib import Path
@@ -120,6 +132,201 @@ def read_version(root: Path) -> str:
     return "v{NODE_MAJOR_VERSION}.{NODE_MINOR_VERSION}.{NODE_PATCH_VERSION}".format(**vals)
 
 
+# ---------------------------------------------------------------------------
+# node.def / forwarder node.dll
+# ---------------------------------------------------------------------------
+# Node's shared Windows build runs tools/gen_node_def.cc, which writes
+# <PRODUCT_DIR>/node.def (out/Release/node.def): one `name = libnode.name [DATA]` line per named
+# export of libnode.dll. node.exe is linked with it, so node.exe forwards those exports.
+_DEF_LINE = re.compile(r"^(\S+)\s*=\s*([^\s.]+)\.(\S+?)(\s+DATA)?\s*$")
+
+
+def find_node_def(root: Path, out_dir: Path) -> Path | None:
+    for c in (out_dir / "node.def", root / "out" / "Release" / "node.def"):
+        if c.is_file():
+            return c
+    return None
+
+
+def check_node_def(node_def: Path) -> tuple[int, list[str]]:
+    """(number of forwarder entries, problems)."""
+    problems, n = [], 0
+    for no, line in enumerate(node_def.read_text(encoding="utf-8-sig").splitlines(), 1):
+        t = line.strip()
+        if not t or t.startswith(";") or t.upper() == "EXPORTS" or t.upper().startswith("LIBRARY"):
+            continue
+        m = _DEF_LINE.match(t)
+        if not m or m.group(2).lower() != "libnode" or m.group(1) != m.group(3):
+            problems.append(f"line {no}: {t[:80]!r}")
+            continue
+        n += 1
+    if n == 0:
+        problems.append("no forwarder entries")
+    return n, problems
+
+
+def _vs_roots() -> list[Path]:
+    roots = []
+    vswhere = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / \
+        "Microsoft Visual Studio" / "Installer" / "vswhere.exe"
+    if vswhere.is_file():
+        r = subprocess.run([str(vswhere), "-all", "-products", "*", "-property", "installationPath"],
+                           capture_output=True, text=True)
+        roots += [Path(x.strip()) for x in r.stdout.splitlines() if x.strip()]
+    for base in (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)")):
+        if base:
+            roots += [Path(x) for x in glob.glob(str(Path(base) / "Microsoft Visual Studio" / "*" / "*"))]
+    return roots
+
+
+def find_vcvarsall() -> Path | None:
+    env = os.environ.get("NODEBRIDGE_VCVARSALL") or os.environ.get("VCVARSALL")
+    if env and Path(env).is_file():
+        return Path(env)
+    for r in _vs_roots():
+        c = r / "VC" / "Auxiliary" / "Build" / "vcvarsall.bat"
+        if c.is_file():
+            return c
+    return None
+
+
+def _run_vc(arch: str, work: Path, commands: list[str]) -> None:
+    vc = find_vcvarsall()
+    if vc is None:
+        raise RuntimeError("vcvarsall.bat not found (install the MSVC build tools)")
+    host = "arm64" if os.environ.get("PROCESSOR_ARCHITECTURE", "").lower() == "arm64" else "x64"
+    arg = arch if host == arch else f"{host}_{arch}"
+    lines = ["@echo off", f'call "{vc}" {arg} >nul', "if errorlevel 1 exit /b 101"]
+    for c in commands:
+        lines += [c, "if errorlevel 1 exit /b 1"]
+    (work / "b.cmd").write_text("\r\n".join(lines) + "\r\n", encoding="ascii")
+    r = subprocess.run(["cmd", "/d", "/c", str(work / "b.cmd")], cwd=work, capture_output=True, text=True,
+                       errors="replace")
+    if r.returncode != 0:
+        raise RuntimeError(f"MSVC command failed ({r.returncode}): {(r.stdout + r.stderr).strip()[:800]}")
+
+
+def build_forwarder(node_def: Path, libnode_lib: Path, arch: str, dest_dir: Path) -> tuple[Path, Path]:
+    """Build the forwarder node.dll and its import library node_fwd.lib from Node's own node.def.
+
+    Same recipe as node_python_bridge tools/node_dll.py:
+      link /DLL /NOENTRY /NODEFAULTLIB /DEF:node.def /OUT:node.dll libnode.lib
+      lib  /DEF:node_fwd.def /OUT:node_fwd.lib      (node_fwd.def = LIBRARY node.dll + the names)
+    Raises RuntimeError."""
+    machine = {"x64": "X64", "x86": "X86", "arm64": "ARM64"}[arch]
+    entries, problems = parse_node_def(node_def)
+    if problems:
+        raise RuntimeError(f"{node_def}: {problems[:3]}")
+    with tempfile.TemporaryDirectory(prefix="pkg-node-dll-") as td:
+        w = Path(td)
+        shutil.copy2(node_def, w / "node.def")
+        fwd = ["LIBRARY node.dll", "EXPORTS"]
+        fwd += [f"    {n}" + (" DATA" if d else "") for n, d in sorted(entries.items())]
+        (w / "node_fwd.def").write_text("\n".join(fwd) + "\n", encoding="ascii")
+        _run_vc(arch, w, [
+            f'link /nologo /DLL /NOENTRY /NODEFAULTLIB /INCREMENTAL:NO /RELEASE /BREPRO '
+            f'/MACHINE:{machine} /DEF:node.def /OUT:node.dll "{libnode_lib}"',
+            f"lib /nologo /DEF:node_fwd.def /MACHINE:{machine} /OUT:node_fwd.lib",
+        ])
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        for name in ("node.dll", "node_fwd.lib"):
+            if not (w / name).is_file():
+                raise RuntimeError(f"{name} was not produced")
+            shutil.copy2(w / name, dest_dir / name)
+    return dest_dir / "node.dll", dest_dir / "node_fwd.lib"
+
+
+def parse_node_def(node_def: Path) -> tuple[dict[str, bool], list[str]]:
+    entries: dict[str, bool] = {}
+    problems: list[str] = []
+    for no, line in enumerate(node_def.read_text(encoding="utf-8-sig").splitlines(), 1):
+        t = line.strip()
+        if not t or t.startswith(";") or t.upper() == "EXPORTS" or t.upper().startswith("LIBRARY"):
+            continue
+        m = _DEF_LINE.match(t)
+        if not m or m.group(2).lower() != "libnode" or m.group(1) != m.group(3):
+            problems.append(f"line {no}: {t[:80]!r}")
+            continue
+        entries[m.group(1)] = bool(m.group(4))
+    if not entries:
+        problems.append("no forwarder entries")
+    return entries, problems
+
+
+def pe_exports(path: Path) -> dict:
+    """Minimal PE reader: machine, is_dll, imports?, entry, {export name: forwarder or None}."""
+    d = path.read_bytes()
+    if d[:2] != b"MZ":
+        raise ValueError(f"{path}: not a PE file")
+    pe = struct.unpack_from("<I", d, 0x3C)[0]
+    machine = struct.unpack_from("<H", d, pe + 4)[0]
+    nsec = struct.unpack_from("<H", d, pe + 6)[0]
+    chars = struct.unpack_from("<H", d, pe + 22)[0]
+    opt_size = struct.unpack_from("<H", d, pe + 20)[0]
+    opt = pe + 24
+    magic = struct.unpack_from("<H", d, opt)[0]
+    entry = struct.unpack_from("<I", d, opt + 16)[0]
+    dd = opt + (112 if magic == 0x20B else 96)
+    secs = []
+    for i in range(nsec):
+        base = opt + opt_size + i * 40
+        vs, va, rs, rp = struct.unpack_from("<IIII", d, base + 8)
+        secs.append((va, max(vs, rs), rp))
+
+    def off(rva):
+        for va, size, rp in secs:
+            if va <= rva < va + size:
+                return rp + (rva - va)
+        return None
+
+    def cstr(o):
+        return d[o:d.index(b"\0", o)].decode("ascii", "replace")
+
+    exports = {}
+    exp_rva, exp_size = struct.unpack_from("<II", d, dd)
+    if exp_rva:
+        o = off(exp_rva)
+        (_f, _t, _a, _b, _n, _base, _nf, nnames, funcs, names, ords) = struct.unpack_from("<IIHHIIIIIII", d, o)
+        fo, no, oo = off(funcs), off(names), off(ords)
+        for i in range(nnames):
+            nm = cstr(off(struct.unpack_from("<I", d, no + 4 * i)[0]))
+            idx = struct.unpack_from("<H", d, oo + 2 * i)[0]
+            frva = struct.unpack_from("<I", d, fo + 4 * idx)[0]
+            exports[nm] = cstr(off(frva)) if exp_rva <= frva < exp_rva + exp_size else None
+    imports = bool(struct.unpack_from("<I", d, dd + 8)[0]) or bool(struct.unpack_from("<I", d, dd + 8 * 13)[0])
+    return {"machine": machine, "is_dll": bool(chars & 0x2000), "imports": imports, "entry": entry,
+            "exports": exports}
+
+
+def forwarder_problems(node_dll: Path, node_def: Path, arch: str) -> list[str]:
+    """node.dll must be a DLL of `arch`, import nothing, have no entry point, and export exactly the
+    names of node.def, each a forwarder to libnode.<same name>."""
+    pe = pe_exports(node_dll)
+    problems = []
+    if pe["machine"] != PE_MACHINE[arch]:
+        problems.append(f"machine 0x{pe['machine']:04x} is not {arch}")
+    if not pe["is_dll"]:
+        problems.append("not a DLL")
+    if pe["imports"]:
+        problems.append("has imports")
+    if pe["entry"]:
+        problems.append("has an entry point")
+    want = set(parse_node_def(node_def)[0])
+    got = set(pe["exports"])
+    if want != got:
+        problems.append(f"export set differs from node.def: {len(want - got)} missing, {len(got - want)} extra")
+    bad = [n for n, f in pe["exports"].items() if f != f"libnode.{n}"]
+    if bad:
+        problems.append(f"{len(bad)} exports are not forwarders to libnode.<name>, e.g. {bad[:3]}")
+    return problems
+
+
+def import_lib_dll_names(path: Path) -> set[str]:
+    """DLL names recorded in the import members of a COFF import library (ASCII scan)."""
+    data = path.read_bytes()
+    return {m.decode("ascii").lower() for m in re.findall(rb"\x00([A-Za-z0-9_\-]+\.(?:dll|exe))\x00", data)}
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--node-dir", required=True, type=Path)
@@ -132,6 +339,18 @@ def main() -> int:
                     help="do not include out/Release/node.exe (included by default)")
     ap.add_argument("--require-node-exe", action="store_true",
                     help="fail when out/Release/node.exe is missing")
+    ap.add_argument("--no-node-def", action="store_true",
+                    help="do not include out/Release/node.def (gen_node_def output)")
+    ap.add_argument("--require-node-def", action="store_true",
+                    help="fail when out/Release/node.def is missing or does not match")
+    ap.add_argument("--no-node-dll", action="store_true",
+                    help="do not include the forwarder out/Release/node.dll")
+    ap.add_argument("--require-node-dll", action="store_true",
+                    help="fail when the forwarder out/Release/node.dll cannot be provided")
+    ap.add_argument("--no-node-fwd-lib", action="store_true",
+                    help="do not include out/Release/node_fwd.lib (import library of the forwarder node.dll)")
+    ap.add_argument("--require-node-fwd-lib", action="store_true",
+                    help="fail when out/Release/node_fwd.lib cannot be provided")
     ap.add_argument("--with-openssl", action="store_true",
                     help="include the bundled OpenSSL headers (only needed by addons using OpenSSL)")
     ap.add_argument("--info", action="append", default=[], metavar="KEY=VALUE",
@@ -205,6 +424,59 @@ def main() -> int:
     if with_node_exe:
         # Same directory as libnode.dll: the loader finds the DLL beside the exe.
         entries.append((node_exe, "out/Release/node.exe"))
+
+    # node.def (gen_node_def output) and the forwarder node.dll built from it.
+    node_def = None if a.no_node_def else find_node_def(root, out_dir)
+    node_def_entries = 0
+    if node_def is not None:
+        node_def_entries, def_problems = check_node_def(node_def)
+        if def_problems:
+            msg = f"{node_def}: not a valid gen_node_def file: {def_problems[:3]}"
+            if a.require_node_def:
+                raise SystemExit(msg)
+            print(f"warning: {msg}; packaging without node.def", file=sys.stderr)
+            node_def = None
+    if node_def is None and not a.no_node_def:
+        if a.require_node_def:
+            raise SystemExit(diagnose_missing(out_dir / "node.def"))
+        print(f"warning: {out_dir / 'node.def'} not found; packaging without node.def", file=sys.stderr)
+    if node_def is not None:
+        entries.append((node_def, "out/Release/node.def"))
+
+    gen_dir = Path(tempfile.mkdtemp(prefix="pkg-libnode-"))
+    node_dll = node_fwd = None
+    if not (a.no_node_dll and a.no_node_fwd_lib):
+        # Always built from the build's own node.def (a node.dll lying in the tree may be something
+        # generated afterwards and is not trusted).
+        err = None
+        if node_def is None:
+            err = "no valid node.def"
+        else:
+            try:
+                node_dll, node_fwd = build_forwarder(node_def, lib, a.arch, gen_dir)
+                probs = forwarder_problems(node_dll, node_def, a.arch)
+                dlls = import_lib_dll_names(node_fwd)
+                if dlls != {"node.dll"}:
+                    probs.append(f"node_fwd.lib import members name {sorted(dlls)}, expected node.dll")
+                if probs:
+                    err = "validation failed: " + "; ".join(probs)
+                    node_dll = node_fwd = None
+            except (RuntimeError, OSError, ValueError) as e:
+                err = str(e)
+        if err:
+            for flag, what in ((a.require_node_dll and not a.no_node_dll, "node.dll"),
+                               (a.require_node_fwd_lib and not a.no_node_fwd_lib, "node_fwd.lib")):
+                if flag:
+                    raise SystemExit(f"the forwarder {what} is required but could not be built: {err}")
+            print(f"warning: packaging without the forwarder node.dll / node_fwd.lib: {err}", file=sys.stderr)
+    if node_dll is not None and not a.no_node_dll:
+        entries.append((node_dll, "out/Release/node.dll"))
+    else:
+        node_dll = None
+    if node_fwd is not None and not a.no_node_fwd_lib:
+        entries.append((node_fwd, "out/Release/node_fwd.lib"))
+    else:
+        node_fwd = None
     if rel_out != "out/Release":
         print(f"note: {rel_out} is stored as out/Release", file=sys.stderr)
 
@@ -254,6 +526,19 @@ def main() -> int:
     if with_node_exe:
         info["node_exe"] = "out/Release/node.exe"
         info["node_exe_sha256"] = hashlib.sha256(node_exe.read_bytes()).hexdigest()
+    info["includes_node_def"] = node_def is not None
+    if node_def is not None:
+        info["node_def"] = "out/Release/node.def"
+        info["node_def_sha256"] = hashlib.sha256(node_def.read_bytes()).hexdigest()
+        info["node_def_entries"] = node_def_entries
+    info["includes_node_dll"] = node_dll is not None
+    if node_dll is not None:
+        info["node_dll"] = "out/Release/node.dll"
+        info["node_dll_sha256"] = hashlib.sha256(node_dll.read_bytes()).hexdigest()
+    info["includes_node_fwd_lib"] = node_fwd is not None
+    if node_fwd is not None:
+        info["node_fwd_lib"] = "out/Release/node_fwd.lib"
+        info["node_fwd_lib_sha256"] = hashlib.sha256(node_fwd.read_bytes()).hexdigest()
     for item in a.info:
         key, sep, value = item.partition("=")
         if not sep or not key:
@@ -306,6 +591,7 @@ def main() -> int:
                   f"{mib(a.pdb_zip.stat().st_size)} zipped")
         else:
             print(f"note: {pdb} not found; no PDB zip written", file=sys.stderr)
+    shutil.rmtree(gen_dir, ignore_errors=True)
     return 0
 
 
