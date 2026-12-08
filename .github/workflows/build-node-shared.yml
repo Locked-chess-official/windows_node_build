@@ -2,7 +2,7 @@ name: Build Node.js (shared, Windows)
 
 # Builds Node.js from source on Windows as a shared library (libnode.dll) for
 # x64 / x86 / arm64, packs a TRIMMED zip per architecture
-# (libnode-win-<arch>.zip: embedder headers + libnode.dll/.lib + npm, see
+# (libnode-win-<arch>.zip: embedder headers + libnode.dll/.lib + node.exe + npm, see
 # scripts/package_libnode.py) and publishes the zips to a GitHub Release named
 # after the Node.js version tag (for example v24.11.1).
 #
@@ -299,6 +299,12 @@ jobs:
             dir /b out\Release
             exit /b 1
           )
+          rem In shared mode vcbuild also links node.exe against libnode.dll; it is packaged beside the DLL.
+          if not exist out\Release\node.exe (
+            echo ::error::vcbuild exited %VCBUILD_ERR% but out\Release\node.exe is missing.
+            dir /b out\Release
+            exit /b 1
+          )
           if not "%VCBUILD_ERR%"=="0" exit /b %VCBUILD_ERR%
 
       - name: Disk usage after build
@@ -322,10 +328,22 @@ jobs:
                     '--info', 'runner=${{ matrix.runner }}',
                     '--info', 'cross_compiled=${{ matrix.cross }}',
                     '--info', 'build_repo=${{ github.repository }}',
-                    '--info', 'build_run=${{ github.run_id }}')
+                    '--info', 'build_run=${{ github.run_id }}',
+                    '--require-node-exe')
           if ($env:INCLUDE_NPM -ne 'true') { $pyArgs += '--no-npm' }
           python @pyArgs
           if ($LASTEXITCODE -ne 0) { Write-Error "packaging failed"; exit 1 }
+          # Smoke-test node.exe from the extracted zip (libnode.dll beside it). Skipped when
+          # cross-compiling (an arm64 exe cannot run on the x64 runner).
+          if ('${{ matrix.cross }}' -ne 'true') {
+            $probe = Join-Path $env:RUNNER_TEMP 'zip-probe'
+            Remove-Item -Recurse -Force $probe -ErrorAction SilentlyContinue
+            Expand-Archive (Join-Path $out "$env:ASSET_BASE.zip") $probe
+            $v = & (Join-Path $probe 'out\Release\node.exe') -p 'process.version + " " + process.arch'
+            if ($LASTEXITCODE -ne 0) { Write-Error "node.exe from the zip does not run"; exit 1 }
+            Write-Host "node.exe from the zip: $v"
+            Remove-Item -Recurse -Force $probe
+          }
           Get-ChildItem $out | Select-Object Name, Length | Format-Table
           foreach ($f in Get-ChildItem $out -File) {
             if ($f.Length -gt 2GB - 1) { Write-Error "$($f.Name) exceeds the 2 GiB release asset limit"; exit 1 }
@@ -420,9 +438,9 @@ jobs:
 
           | Asset | Contents |
           | --- | --- |
-          | libnode-win-<arch>.zip | out/Release/libnode.dll + libnode.lib, public embedder headers (src/, deps/v8/include, deps/uv/include, zlib), config.gypi, deps/npm, LICENSE, BUILD-INFO.json |
+          | libnode-win-<arch>.zip | out/Release/libnode.dll + libnode.lib + node.exe (CLI linked to libnode.dll), public embedder headers (src/, deps/v8/include, deps/uv/include, zlib), config.gypi, deps/npm, LICENSE, BUILD-INFO.json |
           | libnode-win-<arch>.zip.sha256 | SHA-256 of the zip (uploaded last: marks the arch as finished) |
-          | libnode-win-<arch>-pdb.zip | Debug symbols (libnode.pdb), optional |
+          | libnode-win-<arch>-pdb.zip | Debug symbols (libnode.pdb, node.pdb), optional |
 
           The zip keeps the Node.js source-tree layout, so it can be used directly as NODE_SOURCE_DIR
           (node_python_bridge: NODEBRIDGE_LIBNODE_REPO=${GITHUB_REPOSITORY}, NODEBRIDGE_LIBNODE_TAG=${TAG}).

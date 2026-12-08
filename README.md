@@ -1,6 +1,6 @@
 # windows_node_build
 
-Builds [Node.js](https://github.com/nodejs/node) from source on Windows as a **shared library** (`libnode.dll`) for **x64, arm64 and x86**, packs a **trimmed** zip per architecture (the embedder headers, `libnode.dll`/`libnode.lib`, `config.gypi` and npm), and publishes the zips to a GitHub Release named after the Node.js version.
+Builds [Node.js](https://github.com/nodejs/node) from source on Windows as a **shared library** (`libnode.dll`) for **x64, arm64 and x86**, packs a **trimmed** zip per architecture (the embedder headers, `libnode.dll`/`libnode.lib`, `node.exe`, `config.gypi` and npm), and publishes the zips to a GitHub Release named after the Node.js version.
 
 The zips are consumed by [node_python_bridge](https://github.com/Locked-chess-official/node_python_bridge) (`tools/fetch_libnode.py`, `NODEBRIDGE_LIBNODE_REPO=Locked-chess-official/windows_node_build`), but they work for any embedder.
 
@@ -28,7 +28,7 @@ ClangCL is used for Node.js >= 24 (required upstream; `vcbuild.bat` forces it an
    picks the drive with the most free space, shallow-clones Node.js, sets up Python 3.12 / NASM / Rust,
    applies build fixes that the release still needs (see below), runs
    `vcbuild.bat release <arch> dll nosign [clang-cl]`, then `scripts/package_libnode.py`
-   (which also checks that `libnode.dll` is a PE image of the right machine type) and uploads the zips as an artifact (14 days).
+   (which also checks that `libnode.dll` and `node.exe` are PE images of the right machine type), runs `node.exe -p process.version` from the extracted zip (native builds only), and uploads the zips as an artifact (14 days).
 3. `publish` (ubuntu, the only job with `contents: write`): creates the release if needed and uploads every architecture that built; it then fails if any architecture failed.
 
 Inputs:
@@ -55,7 +55,7 @@ Inputs:
 - **Assets per architecture:**
   - `libnode-win-<arch>.zip` (`x64`, `arm64`, `x86`)
   - `libnode-win-<arch>.zip.sha256` (uploaded last: marks the architecture as finished)
-  - `libnode-win-<arch>-pdb.zip` (+ `.sha256`): debug symbols, optional
+  - `libnode-win-<arch>-pdb.zip` (+ `.sha256`): debug symbols (`libnode.pdb`, `node.pdb`), optional
 - Re-running a build replaces the assets of that architecture.
 - Do **not** create the tag or the release with `--target <build sha>`, and do **not** `git push` a tag that points at a historical build commit. `GITHUB_TOKEN` cannot be given `workflows: write`. If that commit's `.github/workflows` differs from `main`, GitHub rejects the ref (`HTTP 403: Resource not accessible by integration`, or `refusing to allow a GitHub App to create or update workflow … without workflows permission`; see [cli/cli#9514](https://github.com/cli/cli/issues/9514) and [actions/checkout#1421](https://github.com/actions/checkout/issues/1421)). An existing tag at any commit is reused and never moved.
 
@@ -67,6 +67,7 @@ The zip keeps the Node.js **source-tree layout** (no top-level folder), so the e
 | --- | --- |
 | `out/Release/libnode.dll` | the shared library (runtime) |
 | `out/Release/libnode.lib` | import library (link time) |
+| `out/Release/node.exe` | the `node` CLI from the same build, linked against `libnode.dll` (kept beside it so it runs from the extracted tree); used to run npm / node-gyp with the same Node.js as the embedded runtime. Zips published before this change do not have it (`BUILD-INFO.json`: `includes_node_exe`). |
 | `src/node.h`, `node_api.h`, `node_api_types.h`, `js_native_api*.h`, `node_buffer.h`, `node_object_wrap.h`, `node_version.h` | public embedder headers |
 | `deps/v8/include/` (public V8, cppgc, libplatform headers) | `node.h` includes `v8.h` / `v8-platform.h` |
 | `deps/uv/include/` | libuv headers (`uv.h`) |
@@ -75,7 +76,7 @@ The zip keeps the Node.js **source-tree layout** (no top-level folder), so the e
 | `deps/npm/` (without `docs/`, `man/`) | npm CLI, for `python -m nodebridge npm ...` |
 | `LICENSE`, `BUILD-INFO.json` | Node.js licence; version, arch, ClangCL, commit, run id |
 
-The header list is taken from Node.js' own `tools/install.py` (the files `install.py install --headers-only` installs as `include/node/`), so it follows upstream. **Not included:** object files, static intermediate libraries, `node.exe`, tests, generated sources, OpenSSL headers (`--with-openssl` adds them) and the PDB (separate asset). Size: roughly 25-40 MiB zipped per arch (libnode.dll ~70-90 MiB uncompressed, headers ~1.3 MiB, npm ~11 MiB) instead of several GiB for the whole tree, so archives are never split.
+The header list is taken from Node.js' own `tools/install.py` (the files `install.py install --headers-only` installs as `include/node/`), so it follows upstream. **Not included:** object files, static intermediate libraries, tests, generated sources, OpenSSL headers (`--with-openssl` adds them) and the PDB (separate asset). Size: roughly 25-40 MiB zipped per arch (libnode.dll ~70-90 MiB uncompressed, headers ~1.3 MiB, npm ~11 MiB) instead of several GiB for the whole tree, so archives are never split.
 
 Package locally after a build:
 

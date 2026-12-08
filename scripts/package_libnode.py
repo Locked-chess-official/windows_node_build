@@ -11,13 +11,17 @@ but only with the files an embedder needs:
     deps/uv/include/**.h                                  (libuv headers)
     deps/zlib/zlib.h  deps/zlib/zconf.h
     out/Release/libnode.dll  out/Release/libnode.lib
+    out/Release/node.exe                                  (node CLI linked to libnode.dll, beside it)
     deps/npm/**                                           (npm CLI, unless --no-npm)
 
 The header set is taken from Node.js' own `tools/install.py` (the same files
 `install.py install --headers-only` would install as include/node/), so it
 follows upstream when headers are added or removed. Object files, static
-intermediate libraries, test binaries, node.exe and generated sources are NOT
-included. The PDB (debug symbols) can be written to a separate zip (--pdb-zip).
+intermediate libraries, test binaries and generated sources are NOT included.
+node.exe (the CLI that `vcbuild ... dll` links against libnode.dll) is stored
+next to libnode.dll so it runs straight from the extracted tree (--no-node-exe
+leaves it out). The PDBs (libnode.pdb, node.pdb) can be written to a separate
+zip (--pdb-zip).
 
 Usage (from anywhere):
     python package_libnode.py --node-dir C:\\node --arch x64 --out dist\\libnode-win-x64.zip
@@ -124,6 +128,10 @@ def main() -> int:
     ap.add_argument("--out", required=True, type=Path, help="output zip path")
     ap.add_argument("--pdb-zip", type=Path, help="also write libnode.pdb into this separate zip")
     ap.add_argument("--no-npm", action="store_true", help="do not include deps/npm")
+    ap.add_argument("--no-node-exe", action="store_true",
+                    help="do not include out/Release/node.exe (included by default)")
+    ap.add_argument("--require-node-exe", action="store_true",
+                    help="fail when out/Release/node.exe is missing")
     ap.add_argument("--with-openssl", action="store_true",
                     help="include the bundled OpenSSL headers (only needed by addons using OpenSSL)")
     ap.add_argument("--info", action="append", default=[], metavar="KEY=VALUE",
@@ -135,6 +143,7 @@ def main() -> int:
     rel_out = f"out/{a.config}"
     out_dir = root / "out" / a.config
     dll, lib = out_dir / "libnode.dll", out_dir / "libnode.lib"
+    node_exe = out_dir / "node.exe"
 
     def diagnose_missing(missing: Path) -> str:
         lines = [f"missing {missing} (is this a finished `vcbuild ... dll` tree?)"]
@@ -160,11 +169,18 @@ def main() -> int:
         if not f.is_file():
             raise SystemExit(diagnose_missing(f))
 
+    with_node_exe = not a.no_node_exe and node_exe.is_file()
+    if not a.no_node_exe and not with_node_exe:
+        if a.require_node_exe:
+            raise SystemExit(diagnose_missing(node_exe))
+        print(f"warning: {node_exe} not found; packaging without node.exe", file=sys.stderr)
+
     if not a.skip_pe_check:
-        got = pe_machine(dll)
-        if got != PE_MACHINE[a.arch]:
-            raise SystemExit(f"{dll}: PE machine 0x{got:04x} does not match --arch {a.arch} "
-                             f"(0x{PE_MACHINE[a.arch]:04x})")
+        for f in [dll] + ([node_exe] if with_node_exe else []):
+            got = pe_machine(f)
+            if got != PE_MACHINE[a.arch]:
+                raise SystemExit(f"{f}: PE machine 0x{got:04x} does not match --arch {a.arch} "
+                                 f"(0x{PE_MACHINE[a.arch]:04x})")
 
     try:
         headers = header_files_from_install_py(root, a.with_openssl)
@@ -186,6 +202,9 @@ def main() -> int:
     # Always store the build outputs under out/Release (what find_node.py looks for).
     entries.append((dll, "out/Release/libnode.dll"))
     entries.append((lib, "out/Release/libnode.lib"))
+    if with_node_exe:
+        # Same directory as libnode.dll: the loader finds the DLL beside the exe.
+        entries.append((node_exe, "out/Release/node.exe"))
     if rel_out != "out/Release":
         print(f"note: {rel_out} is stored as out/Release", file=sys.stderr)
 
@@ -225,12 +244,16 @@ def main() -> int:
         "layout": "node-source-tree-trimmed/1",
         "header_source": header_source,
         "includes_npm": not a.no_npm and (root / "deps" / "npm").is_dir(),
+        "includes_node_exe": with_node_exe,
         "includes_openssl_headers": a.with_openssl,
         "target_arch": variables.get("target_arch"),
         "clang": variables.get("clang"),
         "node_module_version": variables.get("node_module_version"),
         "libnode_dll_sha256": hashlib.sha256(dll.read_bytes()).hexdigest(),
     }
+    if with_node_exe:
+        info["node_exe"] = "out/Release/node.exe"
+        info["node_exe_sha256"] = hashlib.sha256(node_exe.read_bytes()).hexdigest()
     for item in a.info:
         key, sep, value = item.partition("=")
         if not sep or not key:
@@ -268,12 +291,19 @@ def main() -> int:
         pdb = out_dir / "libnode.pdb"
         if pdb.is_file():
             a.pdb_zip.parent.mkdir(parents=True, exist_ok=True)
+            pdbs = [pdb]
+            node_pdb = out_dir / "node.pdb"
+            if with_node_exe and node_pdb.is_file():
+                pdbs.append(node_pdb)
             with zipfile.ZipFile(a.pdb_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as z:
-                z.write(pdb, "out/Release/libnode.pdb")
+                for f in pdbs:
+                    z.write(f, f"out/Release/{f.name}")
             d2 = hashlib.sha256(a.pdb_zip.read_bytes()).hexdigest()
             a.pdb_zip.with_name(a.pdb_zip.name + ".sha256").write_text(
                 f"{d2}  {a.pdb_zip.name}\n", encoding="ascii")
-            print(f"{a.pdb_zip}: {mib(pdb.stat().st_size)} pdb -> {mib(a.pdb_zip.stat().st_size)} zipped")
+            raw = sum(f.stat().st_size for f in pdbs)
+            print(f"{a.pdb_zip}: {', '.join(f.name for f in pdbs)} {mib(raw)} -> "
+                  f"{mib(a.pdb_zip.stat().st_size)} zipped")
         else:
             print(f"note: {pdb} not found; no PDB zip written", file=sys.stderr)
     return 0
